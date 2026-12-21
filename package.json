@@ -1,8 +1,10 @@
 {
   "name": "airlock-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
@@ -13,6 +15,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "dotenv": "^17.2.3",
+    "ignore": "^7.0.6",
     "zod": "^4.1.13"
   },
   "devDependencies": {

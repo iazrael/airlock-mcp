@@ -66,6 +66,31 @@ export function createBridge(cfg: BridgeConfig) {
   if (!roots["default"]) roots["default"] = root;
   const baseUrl = cfg.publicBaseUrl.replace(/\/+$/, "");
   const oauth = new OAuthServer({ baseUrl, pathSecret: cfg.pathSecret, storePath: path.join(cfg.dataDir, "oauth_store.json") });
+  fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+  // 审计日志（JSONL）：谁(clientName/clientId 前 8 位)、何时、调了什么 JSON-RPC method / 工具 / 项目；
+  // 字段一律截 200 字符，客户端可控值经 JSON.stringify 转义，不会破坏单行格式
+  const auditLogPath = path.join(cfg.dataDir, "audit.log");
+  const writeAudit = (clientId: string, method: string, tool?: string, project?: string) => {
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      client: oauth.clientLabel(clientId),
+      method,
+      ...(tool ? { tool } : {}),
+      ...(project ? { project } : {}),
+    });
+    fs.appendFile(auditLogPath, line + "\n", { mode: 0o600 }, (e) => {
+      if (e) console.error("audit log error:", e);
+    });
+  };
+  const auditRpc = (clientId: string, msg: Record<string, unknown>) => {
+    const method = msg.method;
+    if (typeof method !== "string") return;
+    const p = typeof msg.params === "object" && msg.params !== null ? (msg.params as Record<string, unknown>) : {};
+    const tool = method === "tools/call" && typeof p.name === "string" ? p.name.slice(0, 200) : undefined;
+    const args = typeof p.arguments === "object" && p.arguments !== null ? (p.arguments as Record<string, unknown>) : {};
+    const project = typeof args.project === "string" ? args.project.slice(0, 200) : undefined;
+    writeAudit(clientId, method.slice(0, 200), tool, project);
+  };
   const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
   const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot);
   const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
@@ -122,7 +147,8 @@ export function createBridge(cfg: BridgeConfig) {
   async function handleMcp(req: http.IncomingMessage, res: http.ServerResponse) {
     const auth = req.headers.authorization ?? "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!token || !oauth.verifyAccessToken(token)) {
+    const tokenRec = token ? oauth.verifyAccessToken(token) : null;
+    if (!tokenRec) {
       res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "unauthorized" }));
       return;
@@ -136,6 +162,14 @@ export function createBridge(cfg: BridgeConfig) {
         body = await readJsonBody(req);
       } catch {
         return rpcError(res, 400, "Invalid JSON body");
+      }
+      // 单对象与 JSON-RPC batch 数组都审：数组逐条记，防整批绕过审计
+      if (Array.isArray(body)) {
+        for (const m of body) {
+          if (typeof m === "object" && m !== null) auditRpc(tokenRec.clientId, m as Record<string, unknown>);
+        }
+      } else if (typeof body === "object" && body !== null) {
+        auditRpc(tokenRec.clientId, body as Record<string, unknown>);
       }
       if (entry) {
         entry.lastSeen = Date.now();

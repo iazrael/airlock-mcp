@@ -110,6 +110,34 @@ describe("1. OAuth 2.1 client_secret_post + PKCE", () => {
     });
     expect(wrongSecret.status).toBe(401);
   });
+
+  it("stores and echoes client_name from dynamic registration (trimmed)", async () => {
+    const r = await fetch(origin + P + "/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", client_name: "  Gemini  " }),
+    });
+    expect(r.status).toBe(201);
+    expect((await r.json()).client_name).toBe("Gemini");
+  });
+
+  it("ignores non-string client_name and truncates overlong names to 200 chars", async () => {
+    const bad = await fetch(origin + P + "/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", client_name: 12345 }),
+    });
+    expect(bad.status).toBe(201);
+    expect((await bad.json()).client_name).toBeUndefined();
+
+    const long = await fetch(origin + P + "/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", client_name: "x".repeat(250) }),
+    });
+    expect(long.status).toBe(201);
+    expect((await long.json()).client_name).toBe("x".repeat(200));
+  });
 });
 
 describe("2. refresh_token 120s grace window", () => {
@@ -921,7 +949,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
 
       const reg = await (await fetch(o + P + "/oauth/register", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", client_name: "Gemini" }),
       })).json();
       const verifier = "z".repeat(50);
       const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -958,7 +986,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       expect(initBody.result.serverInfo).toMatchObject({
         name: "airlock",
         title: "Airlock",
-        version: "1.0.0",
+        version: "1.0.1",
         icons: [
           { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["128x128"] },
           { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon-64\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["64x64"] },
@@ -998,6 +1026,16 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       expect(rawText.includes("\n")).toBe(false); // compact JSON
       expect(JSON.parse(rawText).content).toBe("1|hello\n2|world");
 
+      // audit log: DCR client_name, rpc methods, tool + project of tools/call;
+      // JSON-RPC batch array must also be audited per-message (no audit-free channel)
+      const batchRes = await rpc([{ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "list_projects", arguments: {} } }], sid);
+      expect(batchRes.status, "batch request should be accepted").toBe(200);
+      await new Promise<void>((r) => setTimeout(r, 50)); // appendFile is async
+      const audit = fs.readFileSync(path.join(tmp, "e2e", "audit.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(audit.some((l) => l.client === "Gemini" && l.method === "initialize")).toBe(true);
+      expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_file" && l.project === "default")).toBe(true);
+      expect(audit.some((l) => l.method === "tools/call" && l.tool === "list_projects")).toBe(true);
+
       const nosid = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/list" });
       expect(nosid.status).toBe(400);
     } finally {
@@ -1016,6 +1054,7 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
     const addr = bridge.server.address() as { port: number };
     const o = `http://127.0.0.1:${addr.port}`;
     try {
+      // no client_name in DCR → audit falls back to first 8 chars of client_id
       const reg = await (await fetch(o + P + "/oauth/register", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
@@ -1108,6 +1147,13 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
 
       const emptyProj = await call(15, "read_file", { path: "other.txt", project: "" });
       expect(JSON.parse(emptyProj.content[0].text).code).toBe("PROJECT_NOT_FOUND");
+
+      // clientLabel fallback: every audit line uses clientId.slice(0, 8) when no client_name
+      await new Promise<void>((r) => setTimeout(r, 50)); // appendFile is async
+      const audit = fs.readFileSync(path.join(tmp, "e2e-mp", "audit.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(audit.length).toBeGreaterThan(0);
+      for (const line of audit) expect(line.client).toBe(reg.client_id.slice(0, 8));
+      expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_file" && l.project === "proj2")).toBe(true);
     } finally {
       await bridge.close();
     }

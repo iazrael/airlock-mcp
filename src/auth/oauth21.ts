@@ -12,6 +12,7 @@ const SCOPES = ["bridge:mcp", "offline_access"];
 interface Client {
   clientId: string; clientSecret?: string; redirectUris: string[];
   authMethod: "client_secret_post" | "client_secret_basic" | "none"; scope: string; issuedAt: number;
+  clientName?: string;
 }
 interface AuthRequest {
   clientId: string; redirectUri: string; scope: string; codeChallenge: string; state?: string;
@@ -105,6 +106,11 @@ export class OAuthServer {
     return rec.scope.split(" ").includes("bridge:mcp") ? rec : null;
   }
 
+  /** Token 校验之外的短身份标签：优先 DCR 自报的 client_name，退化为 clientId 前 8 位 */
+  clientLabel(clientId: string): string {
+    return this.store.clients[clientId]?.clientName ?? clientId.slice(0, 8);
+  }
+
   /** Handles OAuth routes. Returns false if the URL is not an OAuth route. */
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const m = req.method;
@@ -171,8 +177,10 @@ export class OAuthServer {
     const method = (body.token_endpoint_auth_method ?? "client_secret_post") as Client["authMethod"];
     if (!["client_secret_post", "client_secret_basic", "none"].includes(method)) throw oerr(400, "invalid_client_metadata");
     const scope = this.normScope(body.scope);
+    const clientName = typeof body.client_name === "string" ? body.client_name.trim().slice(0, 200) || undefined : undefined;
     const client: Client = {
       clientId: b64u(), redirectUris: uris as string[], authMethod: method, scope, issuedAt: Math.floor(this.now() / 1000),
+      ...(clientName ? { clientName } : {}),
       ...(method === "none" ? {} : { clientSecret: b64u() }),
     };
     this.store.clients[client.clientId] = client;
@@ -185,6 +193,7 @@ export class OAuthServer {
       response_types: ["code"],
       token_endpoint_auth_method: method,
       ...(client.clientSecret ? { client_secret: client.clientSecret, client_secret_expires_at: 0 } : {}),
+      ...(clientName ? { client_name: clientName } : {}),
       scope,
     };
   }

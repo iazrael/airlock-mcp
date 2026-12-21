@@ -30,7 +30,7 @@
 | 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 可逆写 | 工作区内任意目录/worktree 只读查询、受控本地写，以及白名单分支非强制推送到 `origin` |
 | 净室任务 | `job_start`、`job_status`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 无 shell 子进程执行（支持 `wait_seconds` 短阻塞）、进程组强杀、任务列表 |
 
-- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、全链路流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份。
+- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、全链路流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
 
 ## 快速开始
 
