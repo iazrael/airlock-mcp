@@ -1,0 +1,503 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { BridgeError, resolveSafe } from "../security/pathGuard.js";
+import { StreamRedactor } from "../security/credentialPrivacy.js";
+
+const MAX_CONCURRENT = 3;
+const MAX_LOG_BYTES = 32 * 1024 * 1024;
+const MAX_TAIL_READ_BYTES = 1024 * 1024;
+const MAX_TIMEOUT_S = 5400;
+export const DEFAULT_JOB_TTL_MS = 24 * 60 * 60 * 1000;
+const JOB_TEMP_DIR_NAME = /^mcp-job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BLOCKED_BINARIES = new Set([
+  "ssh", "scp", "sftp", "sudo", "su", "doas", "networksetup", "scutil",
+  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+  // raw network binaries: raises the bar against one-shot exfiltration of absolute-path
+  // secrets (bridge .env, ~/.config/gh/hosts.yml). Interpreters (node/python/npm/make
+  // scripts) are deliberately allowed for dev workflows and can still do both — the real
+  // boundary is an OS-level sandbox (seatbelt / dedicated uid), a documented residual risk.
+  "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "openssl",
+  // exec wrappers that would run blocked binaries on their behalf
+  "env", "find", "xargs", "nice", "nohup", "setsid", "stdbuf", "timeout",
+  "script", "screen", "tmux", "launchctl", "open", "osascript", "expect",
+]);
+const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
+// gh carries the account's GitHub privileges; only PR flow is sanctioned
+const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks"]);
+// pushable branch prefixes: git_write worktree_add creates wt/<name>, plus the conventional
+// working prefixes; overridable via GIT_PUSH_PREFIXES in the bridge .env.
+// main/master/release and prefix-less branches always stay blocked.
+export const DEFAULT_PUSH_PREFIXES = ["wt", "feat", "fix", "docs", "chore", "refactor", "perf", "test"];
+const PREFIX_SHAPE = /^[a-z0-9][a-z0-9-]*$/;
+const BRANCH_TAIL = "[A-Za-z0-9][A-Za-z0-9._-]*";
+const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
+
+export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
+
+interface Job {
+  id: string;
+  pid: number;
+  child: ChildProcess;
+  command: string;
+  args: string[];
+  project: string;
+  cwd: string;
+  tempDir: string;
+  logPath: string;
+  startedAt: number;
+  endedAt: number | null;
+  status: JobStatus;
+  exitCode: number | null;
+  signal: string | null;
+  logBytes: number;
+  logCapReached: boolean;
+  stopRequested: boolean;
+  timedOut: boolean;
+  done: Promise<void>;
+}
+
+export interface CommandPolicy {
+  /** true only for the sanctioned `git push origin <prefix>/<name>` shape, which needs the real HOME for ssh key auth. */
+  keepHome: boolean;
+  /** true for allowed gh pr-* calls: GH_TOKEN gets injected instead of the machine-wide gh login. */
+  gh: boolean;
+  /** true for any git command: hooks are force-disabled and terminal prompts suppressed at spawn. */
+  git: boolean;
+}
+
+function hasBlockedSearchFlags(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (
+      a === "--hidden"
+      || a === "--no-ignore"
+      || a.startsWith("--no-ignore-")
+      || a === "--unrestricted"
+      || /^-[A-Za-z0-9.]*[u.]/.test(a)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const GH_CREATE_VALUE_FLAGS = new Set([
+  "-b", "--body", "-t", "--title", "-B", "--base", "-H", "--head",
+  "-R", "--repo", "-m", "--milestone", "-p", "--project", "-r", "--reviewer",
+  "-a", "--assignee", "-l", "--label",
+]);
+
+function hasBlockedGhCreateFlags(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    if (GH_CREATE_VALUE_FLAGS.has(a)) {
+      i++; // skip the inline value token (e.g. Markdown "- Fix ..." body)
+      continue;
+    }
+    if (
+      a === "--body-file" || a.startsWith("--body-file=")
+      || a === "--template" || a.startsWith("--template=")
+      || a === "--attach" || a.startsWith("--attach=")
+      || a === "--recover" || a.startsWith("--recover=")
+      // Catch standalone (-F, -T), attached (-Ffile, -F=file), and clustered (-dF, -fT) short flags
+      || /^-[A-Za-z]*[FT]/.test(a)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Validated before spawn; exported for tests. `pushPrefixes` must already match PREFIX_SHAPE. */
+export function validateCommand(command: string, args: string[], pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES): CommandPolicy {
+  if (!command || /[\s\0]/.test(command) || command.startsWith("-")) {
+    throw new BridgeError("COMMAND_INVALID", "command must be a single binary name or path and must not start with '-'");
+  }
+  // APFS is case-insensitive: /usr/bin/CURL and /usr/bin/GIT really execute — normalize
+  // before every check or the whole policy is bypassable through casing alone.
+  const base = path.basename(command).toLowerCase();
+  if (BLOCKED_BINARIES.has(base)) throw new BridgeError("COMMAND_BLOCKED", `${base} is not allowed`);
+  // Reject standalone git plumbing helpers (e.g. git-config, git-remote, git-push)
+  if (base.startsWith("git-")) {
+    throw new BridgeError("COMMAND_BLOCKED", `${base} is not allowed; use git or git_read/git_write`);
+  }
+  if (base === "rg" || base === "grep" || base === "egrep" || base === "fgrep") {
+    if (hasBlockedSearchFlags(args)) {
+      throw new BridgeError("COMMAND_BLOCKED", "rg/grep flags --hidden/--no-ignore/-u/-. are not allowed; prefer search_text");
+    }
+  }
+  if (base === "git") {
+    if (args.some((a) => BLOCKED_GIT_ARGS.has(a))) {
+      throw new BridgeError("COMMAND_BLOCKED", "git remote/fetch/pull/config/-c are not allowed");
+    }
+    // Reject global options before the subcommand (e.g. --no-pager, -C, --git-dir) so they
+    // can never bypass the push whitelist below; use the tool's cwd parameter instead.
+    if (args.length === 0 || args[0].startsWith("-")) {
+      throw new BridgeError("COMMAND_BLOCKED", "git global flags before subcommand are not allowed; pass the subcommand first and use cwd to target a directory");
+    }
+    if (args[0] === "push") {
+      const branch = new RegExp(`^(?:${pushPrefixes.join("|")})/${BRANCH_TAIL}$`);
+      if (args.length !== 3 || args[1] !== "origin" || !branch.test(args[2]) || args[2].includes("..")) {
+        throw new BridgeError("COMMAND_BLOCKED", `git push only allows "push origin <prefix>/<name>" (prefixes: ${pushPrefixes.join("|")}; no flags, origin only)`);
+      }
+      return { keepHome: true, gh: false, git: true };
+    }
+    return { keepHome: false, gh: false, git: true };
+  }
+  if (base === "gh") {
+    if (args[0] !== "pr" || !GH_ALLOWED.has(args[1] ?? "")) {
+      throw new BridgeError("COMMAND_BLOCKED", 'gh only allows "pr create/view/list/diff/checks"');
+    }
+    if (args[1] === "create" && hasBlockedGhCreateFlags(args.slice(2))) {
+      throw new BridgeError("COMMAND_BLOCKED", "-F/-T/--template/--attach/--body-file/--recover read local files into the PR body; use inline --body");
+    }
+    if (!process.env.GH_TOKEN) {
+      throw new BridgeError("COMMAND_BLOCKED", "gh requires GH_TOKEN in the bridge .env (single-repo fine-grained PAT)");
+    }
+    return { keepHome: false, gh: true, git: false };
+  }
+  return { keepHome: false, gh: false, git: false };
+}
+
+/**
+ * Clean-room env: the real HOME is never handed out (it holds ~/.ssh keys and
+ * ~/.config/gh/hosts.yml a prompt-injected job could read); it is redirected to the
+ * job's private temp dir, except for the sanctioned push shape.
+ */
+export function jobEnv(policy: CommandPolicy, tempDir: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k]!;
+  if (!policy.keepHome) env.HOME = tempDir;
+  if (policy.gh) env.GH_TOKEN = process.env.GH_TOKEN!;
+  if (policy.git) env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
+export class JobManager {
+  private jobs = new Map<string, Job>();
+
+  /** pushPrefixes: GIT_PUSH_PREFIXES from the bridge .env, validated at the config boundary. */
+  constructor(
+    private pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES,
+    private tempRoot = "/tmp",
+  ) {
+    if (!pushPrefixes.length || !pushPrefixes.every((p) => PREFIX_SHAPE.test(p))) {
+      throw new BridgeError("COMMAND_INVALID", "push prefixes must be non-empty [a-z0-9-] tokens (GIT_PUSH_PREFIXES)");
+    }
+  }
+
+  async start(input: {
+    command: string;
+    args?: string[];
+    cwd?: string;
+    timeout_seconds?: number;
+    wait_seconds?: number;
+    tail_lines?: number;
+    root: string;
+    project?: string;
+  }) {
+    const args = input.args ?? [];
+    const policy = validateCommand(input.command, args, this.pushPrefixes);
+    const running = [...this.jobs.values()].filter((j) => j.status === "running").length;
+    if (running >= MAX_CONCURRENT) throw new BridgeError("JOB_LIMIT", `max ${MAX_CONCURRENT} concurrent jobs; call job_list or job_stop`);
+    const safeCwd = resolveSafe(input.root, input.cwd ?? ".");
+    const cwdStat = fs.statSync(safeCwd.real, { throwIfNoEntry: false });
+    if (!cwdStat || !cwdStat.isDirectory()) {
+      throw new BridgeError("CWD_NOT_FOUND", `working directory not found: ${safeCwd.rel || "."}`);
+    }
+    const timeoutS = Math.min(Math.max(input.timeout_seconds ?? 1800, 1), MAX_TIMEOUT_S);
+    const waitS = Math.min(Math.max(input.wait_seconds ?? 0, 0), 25);
+
+    const id = randomUUID();
+    const tempDir = path.join(this.tempRoot, `mcp-job-${randomUUID()}`);
+    fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+    const logPath = path.join(tempDir, "job.log");
+
+    const env = jobEnv(policy, tempDir);
+    env.TMPDIR = tempDir;
+
+    const useNice = process.platform !== "win32";
+    // `--` stops `nice` from interpreting the command as a flag; same hook lockdown as git_read/git_write
+    const gitArgs = policy.git ? ["-c", "core.hooksPath=/dev/null", ...args] : args;
+    const child = spawn(useNice ? "nice" : input.command, useNice ? ["-n", "19", "--", input.command, ...gitArgs] : gitArgs, {
+      cwd: safeCwd.real,
+      env,
+      detached: true,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    // Attach error handler immediately before checking child.pid so async ENOENT can never crash the bridge
+    let spawnErr: Error | undefined;
+    let finishRef: ((code: number | null, signal: NodeJS.Signals | null, err?: Error) => void) | undefined;
+    child.on("error", (e) => {
+      spawnErr = e;
+      if (finishRef) finishRef(null, null, e);
+    });
+
+    if (child.pid === undefined) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      throw new BridgeError("SPAWN_FAILED", spawnErr ? `process did not start: ${spawnErr.message}` : "process did not start");
+    }
+
+    let resolveDone!: () => void;
+    const job: Job = {
+      id,
+      pid: child.pid,
+      child,
+      command: input.command,
+      args: [...args],
+      project: input.project ?? "default",
+      cwd: safeCwd.rel || ".",
+      tempDir,
+      logPath,
+      startedAt: Date.now(),
+      endedAt: null,
+      status: "running",
+      exitCode: null,
+      signal: null,
+      logBytes: 0,
+      logCapReached: false,
+      stopRequested: false,
+      timedOut: false,
+      done: new Promise<void>((r) => (resolveDone = r)),
+    };
+    this.jobs.set(id, job);
+
+    // Stream-redact stdout & stderr independently before writing to disk so job.log never stores
+    // plaintext secrets, UTF-8 multibyte chunks cannot interleave, and cross-line redaction stays intact.
+    const stdoutRedactor = new StreamRedactor();
+    const stderrRedactor = new StreamRedactor();
+    const appendRedacted = (text: string) => {
+      if (!text || job.logCapReached) return;
+      const buf = Buffer.from(text, "utf8");
+      const room = MAX_LOG_BYTES - job.logBytes;
+      const part = buf.length > room ? buf.subarray(0, room) : buf;
+      fs.appendFileSync(logPath, part);
+      job.logBytes += part.length;
+      if (buf.length > room) job.logCapReached = true;
+    };
+    child.stdout!.on("data", (buf: Buffer) => appendRedacted(stdoutRedactor.feed(buf)));
+    child.stderr!.on("data", (buf: Buffer) => appendRedacted(stderrRedactor.feed(buf)));
+
+    const timer = setTimeout(() => {
+      job.timedOut = true;
+      void this.killGroup(job);
+    }, timeoutS * 1000);
+
+    let exitFallback: NodeJS.Timeout | undefined;
+    const finish = (code: number | null, signal: NodeJS.Signals | null, err?: Error) => {
+      if (job.status !== "running") return;
+      clearTimeout(timer);
+      if (exitFallback) clearTimeout(exitFallback);
+      appendRedacted(stdoutRedactor.end());
+      appendRedacted(stderrRedactor.end());
+      if (err) appendRedacted(`spawn error: ${err.message}\n`);
+      job.exitCode = code;
+      job.signal = signal;
+      job.endedAt = Date.now();
+      job.status = job.stopRequested ? "stopped" : job.timedOut ? "timed_out" : code === 0 ? "completed" : "failed";
+      resolveDone();
+    };
+    finishRef = finish;
+    // Prefer `close` so stdout/stderr pipes finish flushing before wait_seconds resolves;
+    // keep a short post-exit fallback in case a detached grandchild holds stdio open.
+    child.on("close", (code, signal) => finish(code, signal));
+    child.on("exit", (code, signal) => {
+      exitFallback = setTimeout(() => finish(code, signal), 200);
+      exitFallback.unref();
+    });
+
+    if (waitS > 0) {
+      const st = await this.status({ job_id: id, wait_seconds: waitS, tail_lines: input.tail_lines });
+      return { ...st, pid: job.pid, temp_dir: tempDir };
+    }
+
+    return { job_id: id, pid: job.pid, status: "running" as const, temp_dir: tempDir };
+  }
+
+  private get(id: string): Job {
+    const j = this.jobs.get(id);
+    if (!j) throw new BridgeError("JOB_NOT_FOUND", id);
+    return j;
+  }
+
+  list() {
+    const jobs = [...this.jobs.values()]
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .map((j) => ({
+        job_id: j.id,
+        status: j.status,
+        command: j.command,
+        args: j.args,
+        project: j.project,
+        cwd: j.cwd,
+        exit_code: j.exitCode,
+        started_at: new Date(j.startedAt).toISOString(),
+        duration_ms: (j.endedAt ?? Date.now()) - j.startedAt,
+      }));
+    const running = jobs.filter((j) => j.status === "running").length;
+    return { running, max_concurrent: MAX_CONCURRENT, jobs };
+  }
+
+  async status(input: { job_id: string; wait_seconds?: number; tail_lines?: number }) {
+    const job = this.get(input.job_id);
+    const wait = Math.min(Math.max(input.wait_seconds ?? 0, 0), 25);
+    const tail = Math.min(Math.max(input.tail_lines ?? 120, 1), 500);
+    if (job.status === "running" && wait > 0) {
+      let t: NodeJS.Timeout;
+      await Promise.race([job.done, new Promise<void>((r) => (t = setTimeout(r, wait * 1000)))]);
+      clearTimeout(t!);
+    }
+    const { text, truncated } = this.tailLog(job, tail);
+    return {
+      job_id: job.id,
+      status: job.status,
+      command: job.command,
+      project: job.project,
+      cwd: job.cwd,
+      exit_code: job.exitCode,
+      signal: job.signal,
+      duration_ms: (job.endedAt ?? Date.now()) - job.startedAt,
+      log_tail: text,
+      log_tail_truncated: truncated,
+      log_cap_reached: job.logCapReached,
+    };
+  }
+
+  private tailLog(job: Job, lines: number): { text: string; truncated: boolean } {
+    if (!fs.existsSync(job.logPath)) return { text: "", truncated: false };
+    const fd = fs.openSync(job.logPath, "r");
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, MAX_TAIL_READ_BYTES);
+      const readTruncated = size > len;
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      // job.log is already stream-redacted at write time; drop any partial first line when seeking mid-file
+      let text = buf.toString("utf8");
+      if (readTruncated) {
+        const nl = text.indexOf("\n");
+        text = nl >= 0 ? text.slice(nl + 1) : "";
+      }
+      const allLines = text.split("\n");
+      if (allLines.length > 1 && allLines[allLines.length - 1] === "") allLines.pop();
+      const lineTruncated = allLines.length > lines;
+      const slice = lineTruncated ? allLines.slice(-lines) : allLines;
+      return { text: slice.join("\n").trimEnd(), truncated: readTruncated || lineTruncated };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private signalGroup(job: Job, sig: NodeJS.Signals): void {
+    try {
+      process.kill(-job.pid, sig);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return;
+      if (code === "EPERM") {
+        // On macOS, killpg can return EPERM for a transitioning/zombie process group; fall back to direct pid
+        try {
+          process.kill(job.pid, sig);
+        } catch (e2) {
+          const c2 = (e2 as NodeJS.ErrnoException).code;
+          if (c2 !== "ESRCH" && c2 !== "EPERM") throw e2;
+        }
+        return;
+      }
+      throw e;
+    }
+  }
+
+  private groupAlive(job: Job): boolean {
+    try {
+      process.kill(-job.pid, 0);
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return false;
+      if (code === "EPERM") {
+        // On macOS, killpg(..., 0) returns EPERM when the group leader is a zombie or unreachable
+        if (job.status !== "running") return false;
+        try {
+          process.kill(job.pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      throw e;
+    }
+  }
+
+  private async killGroup(job: Job): Promise<void> {
+    this.signalGroup(job, "SIGTERM");
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && this.groupAlive(job)) await new Promise((r) => setTimeout(r, 50));
+    if (this.groupAlive(job)) this.signalGroup(job, "SIGKILL");
+  }
+
+  async stop(input: { job_id: string }) {
+    const job = this.get(input.job_id);
+    if (job.status === "running") {
+      job.stopRequested = true;
+      await this.killGroup(job);
+      await Promise.race([job.done, new Promise((r) => setTimeout(r, 1000))]);
+    } else if (this.groupAlive(job)) {
+      await this.killGroup(job); // leftover grandchildren of a finished job
+    }
+    return { job_id: job.id, status: job.status };
+  }
+
+  /** Remove finished job records and orphan /tmp/mcp-job-<uuid> directories older than ttlMs. */
+  prune(ttlMs: number = DEFAULT_JOB_TTL_MS, now: number = Date.now()): { prunedJobs: number; prunedTempDirs: number } {
+    let prunedJobs = 0;
+    let prunedTempDirs = 0;
+
+    for (const [id, job] of this.jobs) {
+      if (job.status === "running" || job.endedAt === null) continue;
+      if (now - job.endedAt <= ttlMs) continue;
+      if (this.groupAlive(job)) continue;
+      try {
+        fs.rmSync(job.tempDir, { recursive: true, force: true });
+      } catch (e) {
+        console.error("job temp dir prune failed:", job.tempDir, e);
+      }
+      this.jobs.delete(id);
+      prunedJobs++;
+    }
+
+    const activeDirs = new Set([...this.jobs.values()].map((j) => j.tempDir));
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(this.tempRoot);
+    } catch {
+      return { prunedJobs, prunedTempDirs };
+    }
+    for (const name of entries) {
+      if (!JOB_TEMP_DIR_NAME.test(name)) continue;
+      const full = path.join(this.tempRoot, name);
+      if (activeDirs.has(full)) continue;
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        if (now - st.mtimeMs <= ttlMs) continue;
+        fs.rmSync(full, { recursive: true, force: true });
+        prunedTempDirs++;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.error("orphan job temp dir prune failed:", full, e);
+        }
+      }
+    }
+    return { prunedJobs, prunedTempDirs };
+  }
+
+  async stopAll(): Promise<void> {
+    await Promise.all([...this.jobs.values()].filter((j) => j.status === "running").map((j) => this.stop({ job_id: j.id })));
+  }
+}

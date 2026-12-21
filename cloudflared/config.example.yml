@@ -1,0 +1,10 @@
+tunnel: <YOUR_CLOUDFLARE_TUNNEL_UUID>
+credentials-file: ~/.cloudflared/<YOUR_CLOUDFLARE_TUNNEL_UUID>.json
+
+ingress:
+  - hostname: bridge.example.com
+    service: http://127.0.0.1:8787
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+  - service: http_status:404

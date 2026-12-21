@@ -1,0 +1,1037 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { OAuthServer } from "../src/auth/oauth21.js";
+import { StreamRedactor, redactText } from "../src/security/credentialPrivacy.js";
+import { resolveSafe } from "../src/security/pathGuard.js";
+import { createFile, editFile, editFiles, listDir, pruneBackups, readFile, searchText } from "../src/tools/fsTools.js";
+import { gitRead, gitWrite } from "../src/tools/gitTools.js";
+import { JobManager, jobEnv, validateCommand } from "../src/jobs/jobManager.js";
+import { createBridge } from "../src/app.js";
+
+const BASE = "https://bridge.example.com";
+const S = "0123456789abcdef0123456789abcdef";
+const P = `/${S}`;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-test-"));
+afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+// ---------- OAuth helpers ----------
+let now = Date.now();
+let oauthServer: http.Server;
+let origin: string;
+
+beforeAll(async () => {
+  const oauth = new OAuthServer({ baseUrl: BASE, pathSecret: S, storePath: path.join(tmp, "oauth.json"), now: () => now });
+  oauthServer = http.createServer((req, res) => {
+    void oauth.handle(req, res, new URL(req.url!, "http://x")).then((ok) => {
+      if (!ok) res.writeHead(404).end();
+    });
+  });
+  await new Promise<void>((r) => oauthServer.listen(0, "127.0.0.1", r));
+  origin = `http://127.0.0.1:${(oauthServer.address() as { port: number }).port}`;
+});
+afterAll(() => new Promise<void>((r) => oauthServer.close(() => r())));
+
+const REDIRECT = "https://gemini.google.com/oauth/callback";
+const form = (o: Record<string, string>) => new URLSearchParams(o).toString();
+const postForm = (p: string, o: Record<string, string>, headers: Record<string, string> = {}) =>
+  fetch(origin + p, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers }, body: form(o) });
+
+async function register(method = "client_secret_post") {
+  const r = await fetch(origin + P + "/oauth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: method, scope: "bridge:mcp offline_access" }),
+  });
+  expect(r.status).toBe(201);
+  return (await r.json()) as { client_id: string; client_secret?: string };
+}
+
+async function getCode(clientId: string, verifier: string): Promise<string> {
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const q = new URLSearchParams({
+    response_type: "code", client_id: clientId, redirect_uri: REDIRECT, scope: "bridge:mcp offline_access",
+    code_challenge: challenge, code_challenge_method: "S256", state: "st1",
+  });
+  const g = await fetch(`${origin}${P}/oauth/authorize?${q}`);
+  const cookie = g.headers.get("set-cookie")!.split(";")[0];
+  const html = await g.text();
+  const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+  const p = await fetch(origin + P + "/oauth/authorize", {
+    method: "POST", redirect: "manual",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve" }),
+  });
+  expect(p.status).toBe(302);
+  const loc = new URL(p.headers.get("location")!);
+  expect(loc.searchParams.get("state")).toBe("st1");
+  return loc.searchParams.get("code")!;
+}
+
+describe("1. OAuth 2.1 client_secret_post + PKCE", () => {
+  it("issues secret, exchanges code via form-body credentials, rejects bad verifier and mixed auth", async () => {
+    const c = await register();
+    expect(c.client_secret).toBeTruthy();
+    const verifier = "v".repeat(50);
+
+    const code = await getCode(c.client_id, verifier);
+    const ok = await postForm(P + "/oauth/token", {
+      grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: verifier,
+      client_id: c.client_id, client_secret: c.client_secret!,
+    });
+    expect(ok.status).toBe(200);
+    const body = await ok.json();
+    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 1800 });
+    expect(body.access_token && body.refresh_token).toBeTruthy();
+
+    const bad = await postForm(P + "/oauth/token", {
+      grant_type: "authorization_code", code: await getCode(c.client_id, verifier), code_verifier: "wrong",
+      client_id: c.client_id, client_secret: c.client_secret!,
+    });
+    expect(bad.status).toBe(400);
+    expect((await bad.json()).error).toBe("invalid_grant");
+
+    const basic = Buffer.from(`${c.client_id}:${c.client_secret}`).toString("base64");
+    const mixed = await postForm(
+      P + "/oauth/token",
+      { grant_type: "authorization_code", code: await getCode(c.client_id, verifier), code_verifier: verifier, client_id: c.client_id, client_secret: c.client_secret! },
+      { Authorization: `Basic ${basic}` },
+    );
+    expect(mixed.status).toBe(400);
+    expect((await mixed.json()).error).toBe("invalid_request");
+
+    const wrongSecret = await postForm(P + "/oauth/token", {
+      grant_type: "authorization_code", code: await getCode(c.client_id, verifier), code_verifier: verifier,
+      client_id: c.client_id, client_secret: "nope",
+    });
+    expect(wrongSecret.status).toBe(401);
+  });
+});
+
+describe("2. refresh_token 120s grace window", () => {
+  async function tokens() {
+    const c = await register();
+    const verifier = "w".repeat(50);
+    const r = await postForm(P + "/oauth/token", {
+      grant_type: "authorization_code", code: await getCode(c.client_id, verifier), code_verifier: verifier,
+      client_id: c.client_id, client_secret: c.client_secret!,
+    });
+    return { c, t: await r.json() };
+  }
+  const refresh = (c: { client_id: string; client_secret?: string }, rt: string, extra: Record<string, string> = {}) =>
+    postForm(P + "/oauth/token", { grant_type: "refresh_token", refresh_token: rt, client_id: c.client_id, client_secret: c.client_secret!, ...extra });
+
+  it("replays identical tokens within 120s", async () => {
+    const { c, t } = await tokens();
+    const first = await (await refresh(c, t.refresh_token)).json();
+    expect(first.access_token).not.toBe(t.access_token);
+    now += 30_000;
+    const replay = await refresh(c, t.refresh_token);
+    expect(replay.status).toBe(200);
+    const again = await replay.json();
+    expect(again.access_token).toBe(first.access_token);
+    expect(again.refresh_token).toBe(first.refresh_token);
+    expect(again.expires_in).toBeLessThan(first.expires_in);
+    const disk = JSON.parse(fs.readFileSync(path.join(tmp, "oauth.json"), "utf8"));
+    expect(disk.refreshTokens[t.refresh_token].rotationGrace).toBeTruthy();
+  });
+
+  it("rejects after 120s, for another client, and for another resource", async () => {
+    const { c, t } = await tokens();
+    await refresh(c, t.refresh_token);
+    const other = await register();
+    const r1 = await refresh(other, t.refresh_token);
+    expect(r1.status).toBe(400);
+    expect((await r1.json()).error).toBe("invalid_grant");
+    const r2 = await refresh(c, t.refresh_token, { resource: "https://evil.example.com/mcp" });
+    expect(r2.status).toBe(400);
+    now += 121_000;
+    const r3 = await refresh(c, t.refresh_token);
+    expect(r3.status).toBe(400);
+    expect((await r3.json()).error).toBe("invalid_grant");
+  });
+});
+
+// ---------- workspace fixtures ----------
+const ws = fs.mkdtempSync(path.join(tmp, "ws-"));
+const outside = path.join(tmp, "outside.txt");
+fs.writeFileSync(outside, "outside");
+fs.writeFileSync(path.join(ws, "a.txt"), "hello\nworld\n");
+fs.writeFileSync(path.join(ws, "binary.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+fs.writeFileSync(path.join(ws, "long.txt"), Array.from({ length: 350 }, (_, i) => `line-${i + 1}`).join("\n") + "\n");
+fs.writeFileSync(path.join(ws, ".env"), "TOKEN=abc_secret_env");
+fs.mkdirSync(path.join(ws, ".ssh"));
+fs.writeFileSync(path.join(ws, ".ssh", "id_rsa"), "x");
+fs.writeFileSync(path.join(ws, "cert.pem"), "x");
+fs.symlinkSync(outside, path.join(ws, "link.txt"));
+fs.symlinkSync(path.join(ws, ".env"), path.join(ws, "envlink.txt"));
+const ctx = { root: ws, backupDir: path.join(tmp, "backups") };
+const ws2 = fs.mkdtempSync(path.join(tmp, "ws2-"));
+fs.writeFileSync(path.join(ws2, "other.txt"), "second workspace\n");
+fs.writeFileSync(path.join(ws2, ".env"), "TOKEN=proj2secret");
+fs.symlinkSync(outside, path.join(ws2, "link2.txt"));
+execFileSync("git", ["init", "-q", "-b", "main"], { cwd: ws2, stdio: "ignore" });
+
+describe("3. path traversal, symlink escape, read_file & list_dir", () => {
+  it("rejects traversal, secret files, and binary files", () => {
+    for (const p of ["../outside.txt", ".env", ".ssh/id_rsa", ".SSH/id_rsa", "cert.pem", "/etc/passwd", "/"]) {
+      expect(() => resolveSafe(ws, p), p).toThrow(/PATH_/);
+    }
+    expect(() => resolveSafe(ws, ".GIT/config", { write: true })).toThrow(/PATH_FORBIDDEN/);
+    expect(() => readFile(ctx, { path: ".env" })).toThrow(/PATH_FORBIDDEN/);
+    expect(() => readFile(ctx, { path: "binary.bin" })).toThrow(/BINARY_FILE/);
+    expect(() => readFile(ctx, { path: "does-not-exist.txt" })).toThrow(/PATH_NOT_FOUND/);
+    expect(() => listDir(ctx, { path: "no-such-dir" })).toThrow(/PATH_NOT_FOUND/);
+    expect(() => listDir(ctx, { path: "a.txt" })).toThrow(/NOT_A_DIR/);
+  });
+
+  it("rejects symlinks resolving outside or to secrets (read and edit)", () => {
+    expect(() => readFile(ctx, { path: "link.txt" })).toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    expect(() => editFile(ctx, { path: "link.txt", old_text: "outside", new_text: "x" })).toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    expect(() => readFile(ctx, { path: "envlink.txt" })).toThrow(/PATH_FORBIDDEN/);
+    expect(fs.readFileSync(outside, "utf8")).toBe("outside");
+  });
+
+  it("reads files with 1-based line prefixes, defaults to 500 lines, and handles out-of-range start_line", () => {
+    expect(readFile(ctx, { path: "a.txt" })).toMatchObject({
+      start_line: 1,
+      end_line: 2,
+      lines_returned: 2,
+      total_lines: 2,
+      content: "1|hello\n2|world",
+      truncated: false,
+    });
+    const longRes = readFile(ctx, { path: "long.txt" });
+    expect(longRes.lines_returned).toBe(350);
+    expect(longRes.truncated).toBe(false);
+    expect(longRes.content).toContain("350|line-350");
+
+    const pastEof = readFile(ctx, { path: "a.txt", start_line: 99 });
+    expect(pastEof).toMatchObject({
+      start_line: 99,
+      end_line: 99,
+      lines_returned: 0,
+      total_lines: 2,
+      content: "",
+      truncated: false,
+    });
+    expect(() => readFile(ctx, { path: "a.txt", start_line: 10, end_line: 5 })).toThrow(/INVALID_RANGE/);
+
+    const ld = listDir(ctx, {});
+    expect(ld.root).toBe(".");
+    expect(ld.entries.some((e) => e.path === "a.txt")).toBe(true);
+  });
+});
+
+describe("4. redaction & marker write-back rejection", () => {
+  it("redacts chunk-split UTF-8 keys, YAML block scalars, JSON, PEM; keeps benign identifiers", () => {
+    const text = [
+      "密码=hunter2长密码",
+      "db:",
+      "  password: |",
+      "    line-one",
+      "    line-two",
+      "  host: localhost",
+      '{"token": "abc123def"}',
+      "{",
+      '  "api_secret":',
+      '    "multi-line-value"',
+      "}",
+      "-----BEGIN PRIVATE KEY-----",
+      "MIIEvQIBADANBgkq",
+      "-----END PRIVATE KEY-----",
+      "Authorization: Bearer abc.def.ghi",
+      "job_20261213_sample_test_name passed",
+      "commit 0123456789abcdef0123456789abcdef01234567",
+    ].join("\n") + "\n";
+    const bytes = Buffer.from(text, "utf8");
+    const r = new StreamRedactor();
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 7) out += r.feed(bytes.subarray(i, i + 7));
+    out += r.end();
+    for (const leak of ["hunter2", "line-one", "line-two", "abc123def", "multi-line-value", "MIIEvQ", "abc.def.ghi"]) {
+      expect(out, leak).not.toContain(leak);
+    }
+    expect(out).toContain("[已打码]");
+    expect(out).toContain("host: localhost");
+    expect(out).toContain("job_20261213_sample_test_name");
+    expect(out).toContain("0123456789abcdef0123456789abcdef01234567");
+    expect(redactText("x=1\n")).toBe("x=1\n");
+  });
+
+  it("read_file redacts start-of-line and multi-line secrets even when start_line skips the key line", () => {
+    const f = path.join(ws, "cfg.yaml");
+    fs.writeFileSync(
+      f,
+      [
+        "host: localhost",
+        "api_key: supersecretvalue",
+        "db:",
+        "  password: |",
+        "    multiline-secret-1",
+        "    multiline-secret-2",
+        "  user: app",
+        "-----BEGIN PRIVATE KEY-----",
+        "abc/def+ghi/jklmno",
+        "-----END PRIVATE KEY-----",
+      ].join("\n") + "\n",
+    );
+    const full = readFile(ctx, { path: "cfg.yaml" });
+    expect(full.content).toContain("1|host: localhost");
+    expect(full.content).toContain("2|api_key: [已打码]");
+    expect(full.content).not.toContain("multiline-secret");
+    expect(full.content).not.toContain("abc/def+ghi");
+
+    // Requesting start_line in the middle of a YAML block scalar or PEM must still stay redacted
+    const midYaml = readFile(ctx, { path: "cfg.yaml", start_line: 5, end_line: 7 });
+    expect(midYaml.content).not.toContain("multiline-secret");
+    expect(midYaml.content).toContain("7|  user: app");
+    const midPem = readFile(ctx, { path: "cfg.yaml", start_line: 9, end_line: 10 });
+    expect(midPem.content).not.toContain("abc/def+ghi");
+  });
+
+  it("edit_file rejects [已打码], binary, resulting >5MiB, and handles long Chinese paths for backups", () => {
+    const f = path.join(ws, "b.txt");
+    fs.writeFileSync(f, "keep me\n");
+    expect(() => editFile(ctx, { path: "b.txt", old_text: "keep", new_text: "[已打码]" })).toThrow(/REDACTION_MARKER_REJECTED/);
+    expect(() => editFile(ctx, { path: "b.txt", old_text: "keep", new_text: "x".repeat(5 * 1024 * 1024 + 1) })).toThrow(/CONTENT_TOO_LARGE/);
+    expect(() => editFile(ctx, { path: "binary.bin", old_text: "a", new_text: "b" })).toThrow(/BINARY_FILE/);
+    // resulting-size expansion guard (small new_text repeated many times > 5MiB)
+    const exp = path.join(ws, "expand.txt");
+    fs.writeFileSync(exp, "a".repeat(60));
+    expect(() => editFile(ctx, { path: "expand.txt", old_text: "a", new_text: "x".repeat(100_000), expected_replacements: 60 }))
+      .toThrow(/CONTENT_TOO_LARGE/);
+    expect(fs.readFileSync(f, "utf8")).toBe("keep me\n");
+    const ok = editFile(ctx, { path: "b.txt", old_text: "keep", new_text: "kept" });
+    expect(ok.replacements).toBe(1);
+    expect(fs.readFileSync(ok.backup_path, "utf8")).toBe("keep me\n");
+    expect(() => editFile(ctx, { path: "b.txt", old_text: "nomatch", new_text: "x" })).toThrow(/REPLACEMENT_COUNT_MISMATCH/);
+
+    // Long Chinese filename (>255 encoded bytes) must not fail with ENAMETOOLONG during backup
+    const longZh = `docs/${"很长的中文路径名称测试".repeat(4)}.md`;
+    createFile(ctx, { path: longZh, content: "hello\n" });
+    const zhEdit = editFile(ctx, { path: longZh, old_text: "hello", new_text: "world" });
+    expect(fs.existsSync(zhEdit.backup_path)).toBe(true);
+  });
+});
+
+describe("4b. create_file creates only", () => {
+  it("creates a new file with nested dirs and Chinese content", () => {
+    const r = createFile(ctx, { path: "docs/design/移动端新文档.md", content: "# 标题\n\n正文内容\n" });
+    expect(r.path).toBe("docs/design/移动端新文档.md");
+    expect(r.bytes).toBe(Buffer.byteLength("# 标题\n\n正文内容\n", "utf8"));
+    expect(fs.readFileSync(path.join(ws, "docs/design/移动端新文档.md"), "utf8")).toBe("# 标题\n\n正文内容\n");
+  });
+  it("fails if the target already exists and leaves it untouched", () => {
+    const f = path.join(ws, "c.txt");
+    fs.writeFileSync(f, "original\n");
+    expect(() => createFile(ctx, { path: "c.txt", content: "overwrite" })).toThrow(/FILE_EXISTS/);
+    expect(fs.readFileSync(f, "utf8")).toBe("original\n");
+  });
+  it("rejects dangling symlinks instead of writing through them", () => {
+    const target = path.join(tmp, "no-such-dir", "escaped.txt");
+    fs.symlinkSync(target, path.join(ws, "dangling.txt"));
+    expect(() => createFile(ctx, { path: "dangling.txt", content: "x" })).toThrow(/FILE_EXISTS/);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+  it("rejects [已打码] content and >5MiB content without creating the file", () => {
+    expect(() => createFile(ctx, { path: "d.txt", content: "x [已打码] y" })).toThrow(/REDACTION_MARKER_REJECTED/);
+    expect(fs.existsSync(path.join(ws, "d.txt"))).toBe(false);
+    expect(() => createFile(ctx, { path: "big.bin", content: "x".repeat(5 * 1024 * 1024 + 1) })).toThrow(/CONTENT_TOO_LARGE/);
+    expect(fs.existsSync(path.join(ws, "big.bin"))).toBe(false);
+  });
+  it("rejects secret paths, .git targets, and symlinks outside workspace", () => {
+    expect(() => createFile(ctx, { path: ".env.new", content: "x" })).toThrow(/PATH_/);
+    expect(() => createFile(ctx, { path: "cert2.pem", content: "x" })).toThrow(/PATH_/);
+    expect(() => createFile(ctx, { path: ".git/hooks/x", content: "x" })).toThrow(/PATH_/);
+    expect(() => createFile(ctx, { path: "envlink.txt", content: "x" })).toThrow(/PATH_FORBIDDEN/);
+    expect(() => createFile(ctx, { path: "link.txt", content: "x" })).toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    expect(fs.readFileSync(outside, "utf8")).toBe("outside");
+  });
+});
+
+describe("4c. atomic batch edit_files (multi-file and same-file multi-hunk)", () => {
+  it("applies edits across files and multiple sequential edits within the same file", () => {
+    createFile(ctx, { path: "b1.txt", content: "alpha beta\ngamma\nomega\n" });
+    createFile(ctx, { path: "b2.txt", content: "one one two\n" });
+    const r = editFiles(ctx, {
+      edits: [
+        { path: "b1.txt", old_text: "beta", new_text: "BETA" },
+        { path: "b1.txt", old_text: "omega", new_text: "OMEGA" },
+        { path: "b2.txt", old_text: "one", new_text: "1", expected_replacements: 2 },
+      ],
+    });
+    expect(r.applied_edits).toBe(3);
+    expect(r.files_modified).toBe(2);
+    expect(r.results.map((x) => x.path)).toEqual(["b1.txt", "b2.txt"]);
+    expect(r.results[0].replacements).toBe(2);
+    expect(fs.readFileSync(path.join(ws, "b1.txt"), "utf8")).toBe("alpha BETA\ngamma\nOMEGA\n");
+    expect(fs.readFileSync(path.join(ws, "b2.txt"), "utf8")).toBe("1 1 two\n");
+    for (const x of r.results) expect(fs.existsSync(x.backup_path)).toBe(true);
+  });
+
+  it("writes nothing when any edit fails validation (including second edit on same file)", () => {
+    createFile(ctx, { path: "b3.txt", content: "keep\n" });
+    createFile(ctx, { path: "b4.txt", content: "x\n" });
+    expect(() => editFiles(ctx, {
+      edits: [
+        { path: "b3.txt", old_text: "keep", new_text: "changed" },
+        { path: "b4.txt", old_text: "nope", new_text: "y" },
+      ],
+    })).toThrow(/REPLACEMENT_COUNT_MISMATCH/);
+    expect(fs.readFileSync(path.join(ws, "b3.txt"), "utf8")).toBe("keep\n");
+
+    expect(() => editFiles(ctx, {
+      edits: [
+        { path: "b3.txt", old_text: "keep", new_text: "step1" },
+        { path: "b3.txt", old_text: "keep", new_text: "step2" },
+      ],
+    })).toThrow(/REPLACEMENT_COUNT_MISMATCH/);
+    expect(fs.readFileSync(path.join(ws, "b3.txt"), "utf8")).toBe("keep\n");
+  });
+
+  it("rejects oversized batches, redaction, and empty input", () => {
+    createFile(ctx, { path: "b5.txt", content: "a\n" });
+    expect(() => editFiles(ctx, {
+      edits: Array.from({ length: 21 }, (_, i) => ({ path: `x${i}.txt`, old_text: "a", new_text: "b" })),
+    })).toThrow(/BATCH_TOO_LARGE/);
+    expect(() => editFiles(ctx, { edits: [{ path: "b5.txt", old_text: "a", new_text: "[已打码]" }] }))
+      .toThrow(/REDACTION_MARKER_REJECTED/);
+    expect(() => editFiles(ctx, { edits: [] })).toThrow(/BATCH_EMPTY/);
+    expect(fs.readFileSync(path.join(ws, "b5.txt"), "utf8")).toBe("a\n");
+  });
+});
+
+describe("4d. read-only search_text", () => {
+  beforeAll(() => {
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "foo.ts"), "export function FindTarget() {\n  const token = 'sk-1234567890abcdefghij';\n  return 'findTarget';\n}\n");
+    fs.writeFileSync(path.join(ws, "src", "bar.md"), "# FindTarget Docs\nline two\n");
+    fs.writeFileSync(path.join(ws, "node_modules", "pkg", "index.js"), "FindTarget in node_modules\n");
+  });
+
+  it("searches literal and regex matches, respects file_ext and case_sensitive, skips secrets/symlinks/node_modules", () => {
+    const lit = searchText(ctx, { query: "FindTarget" });
+    expect(lit.matches.map((m) => `${m.path}:${m.line}`)).toEqual(["src/bar.md:1", "src/foo.ts:1"]);
+    expect(lit.truncated).toBe(false);
+
+    const ci = searchText(ctx, { query: "findtarget", case_sensitive: false, file_ext: ["ts"] });
+    expect(ci.matches.map((m) => `${m.path}:${m.line}`)).toEqual(["src/foo.ts:1", "src/foo.ts:3"]);
+
+    const re = searchText(ctx, { query: "function\\s+Find\\w+", is_regex: true, path: "src/foo.ts" });
+    expect(re.matches).toHaveLength(1);
+    expect(re.matches[0].line).toBe(1);
+
+    // secrets inside .env or redacted inline tokens must never be searchable
+    expect(searchText(ctx, { query: "abc_secret_env" }).matches).toEqual([]);
+    expect(searchText(ctx, { query: "sk-1234567890abcdefghij" }).matches).toEqual([]);
+    // symlinks pointing outside must never be searched
+    expect(searchText(ctx, { query: "outside" }).matches).toEqual([]);
+  });
+
+  it("enforces max_matches truncation and rejects empty query / invalid regex", () => {
+    const capped = searchText(ctx, { query: "line-", path: "long.txt", max_matches: 3 });
+    expect(capped.matches).toHaveLength(3);
+    expect(capped.truncated).toBe(true);
+    expect(() => searchText(ctx, { query: "" })).toThrow(/QUERY_EMPTY/);
+    expect(() => searchText(ctx, { query: "[unclosed", is_regex: true })).toThrow(/INVALID_REGEX/);
+  });
+});
+
+const alive = (pid: number) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () => {
+  const jobs = new JobManager();
+  afterAll(() => jobs.stopAll());
+
+  it("hides bridge secrets, redirects HOME/TMPDIR, and does not inject DATABASE_URL/DB_PATH/DATA_DIR", async () => {
+    process.env.BRIDGE_INTERNAL_SECRET = "topsecret";
+    const s = await jobs.start({
+      root: ws,
+      command: "node",
+      args: [
+        "-e",
+        "console.log(JSON.stringify({s:process.env.BRIDGE_INTERNAL_SECRET??null,t:process.env.TMPDIR,h:process.env.HOME,db:process.env.DATABASE_URL??null,dp:process.env.DB_PATH??null,dd:process.env.DATA_DIR??null}))",
+      ],
+      wait_seconds: 5,
+    });
+    delete process.env.BRIDGE_INTERNAL_SECRET;
+    expect(s.status).toBe("completed");
+    if (!("log_tail" in s)) throw new Error("expected log_tail when wait_seconds > 0");
+    const env = JSON.parse(s.log_tail);
+    expect(env.s).toBeNull();
+    expect(env.t).toMatch(/^\/tmp\/mcp-job-/);
+    expect(env.h).toBe(env.t);
+    expect(env.db).toBeNull();
+    expect(env.dp).toBeNull();
+    expect(env.dd).toBeNull();
+  });
+
+  it("wait_seconds returns early on both job_start and job_status, reports truncation accurately, and job_stop keeps finished status", async () => {
+    const t0 = Date.now();
+    const res = await jobs.start({
+      root: ws,
+      command: "node",
+      args: ["-e", "for(let i=1;i<=10;i++)console.log('L'+i)"],
+      wait_seconds: 20,
+      tail_lines: 3,
+    });
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(res.status).toBe("completed");
+    if (!("log_tail" in res)) throw new Error("expected log_tail");
+    expect(res.log_tail).toBe("L8\nL9\nL10");
+    expect(res.log_tail_truncated).toBe(true);
+    expect(res.log_cap_reached).toBe(false);
+
+    // stopping an already-completed job returns its real status ("completed"), not "stopped"
+    const stopped = await jobs.stop({ job_id: res.job_id });
+    expect(stopped.status).toBe("completed");
+
+    // job_list exposes recent jobs and concurrency stats
+    const listed = jobs.list();
+    expect(listed.max_concurrent).toBe(3);
+    expect(listed.jobs.some((j) => j.job_id === res.job_id && j.status === "completed")).toBe(true);
+  });
+
+  it("job runs in the root passed to start (multi-project)", async () => {
+    const s = await jobs.start({
+      root: ws2,
+      project: "proj2",
+      command: "node",
+      args: ["-e", "console.log(process.cwd())"],
+      wait_seconds: 5,
+    });
+    expect(s.status).toBe("completed");
+    if (!("log_tail" in s)) throw new Error("expected log_tail");
+    expect(s.log_tail).toBe(fs.realpathSync.native(ws2));
+    expect(s.project).toBe("proj2");
+  });
+
+  it("job_stop kills parent and grandchild via the process group", async () => {
+    const script =
+      "const {spawn}=require('child_process');" +
+      "const c=spawn('node',['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});" +
+      "console.log(JSON.stringify({parent:process.pid,child:c.pid}));setInterval(()=>{},1000)";
+    const j = await jobs.start({ root: ws, command: "node", args: ["-e", script] });
+    let pids: { parent: number; child: number } | undefined;
+    for (let i = 0; i < 50 && !pids; i++) {
+      await sleep(100);
+      const s = await jobs.status({ job_id: j.job_id });
+      try { pids = JSON.parse(s.log_tail); } catch { /* not yet */ }
+    }
+    expect(pids).toBeTruthy();
+    expect(alive(pids!.parent) && alive(pids!.child)).toBe(true);
+    expect((await jobs.stop({ job_id: j.job_id })).status).toBe("stopped");
+    for (let i = 0; i < 30 && (alive(pids!.parent) || alive(pids!.child)); i++) await sleep(100);
+    expect(alive(pids!.parent)).toBe(false);
+    expect(alive(pids!.child)).toBe(false);
+  });
+
+  it("blocks ssh/sudo/shells, git push, dash commands (nice bypass), and nonexistent cwd without crashing", async () => {
+    await expect(jobs.start({ root: ws, command: "ssh", args: ["host"] })).rejects.toThrow(/COMMAND_BLOCKED/);
+    await expect(jobs.start({ root: ws, command: "bash", args: ["-c", "id"] })).rejects.toThrow(/COMMAND_BLOCKED/);
+    await expect(jobs.start({ root: ws, command: "git", args: ["push"] })).rejects.toThrow(/COMMAND_BLOCKED/);
+    await expect(jobs.start({ root: ws, command: "--", args: ["sh", "-c", "id"] })).rejects.toThrow(/COMMAND_INVALID/);
+    await expect(jobs.start({ root: ws, command: "-n", args: ["0", "curl", "https://example.com"] })).rejects.toThrow(/COMMAND_INVALID/);
+    await expect(jobs.start({ root: ws, command: "node", args: ["-v"], cwd: "no-such-dir" })).rejects.toThrow(/CWD_NOT_FOUND/);
+  });
+
+  it("redacts secrets before persisting job.log so disk logs never contain plaintext secrets", async () => {
+    const s = await jobs.start({
+      root: ws,
+      command: "node",
+      args: ["-e", "console.log('API_TOKEN=supersecret_disk_value_123')"],
+      wait_seconds: 5,
+    });
+    expect(s.status).toBe("completed");
+    if (!("log_tail" in s)) throw new Error("expected log_tail");
+    expect(s.log_tail).toBe("API_TOKEN=[已打码]");
+    const diskLog = fs.readFileSync(path.join(s.temp_dir, "job.log"), "utf8");
+    expect(diskLog).not.toContain("supersecret_disk_value_123");
+    expect(diskLog).toContain("[已打码]");
+  });
+
+  it("command policy: gh pr allowlist, exact push shape, git global flag block, rg/grep ignore-bypass block, network binaries blocked", () => {
+    const saved = process.env.GH_TOKEN;
+    const restore = () => { if (saved === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = saved; };
+    delete process.env.GH_TOKEN;
+    expect(() => validateCommand("gh", ["pr", "view"])).toThrow(/GH_TOKEN/);
+    process.env.GH_TOKEN = "github_pat_testtoken1234567890";
+    expect(validateCommand("gh", ["pr", "view"])).toEqual({ keepHome: false, gh: true, git: false });
+    expect(validateCommand("gh", ["pr", "create", "--repo", "x/y", "--title", "t"]).gh).toBe(true);
+    for (const a of [["api", "repos/x/y"], ["auth", "token"], ["release", "create"], ["workflow", "run"],
+      ["repo", "view"], ["extension", "list"], [], ["pr"], ["pr", "checkout"], ["pr", "merge"], ["pr", "ready"],
+      ["pr", "create", "--body-file", "/Users/x/.ssh/id_ed25519"], ["pr", "create", "-F", "/tmp/x"],
+      ["pr", "comment", "--body-file=/tmp/x"], ["pr", "create", "-F=/tmp/x"], ["pr", "create", "-F/tmp/x"],
+      ["pr", "create", "-T", "/tmp/x"], ["pr", "create", "-T=/tmp/x"], ["pr", "create", "--template", "/tmp/x"],
+      ["pr", "create", "--template=/tmp/x"], ["pr", "create", "--attach", "/tmp/x"], ["pr", "create", "--attach=/tmp/x"],
+      ["pr", "create", "-dF", "/tmp/x"], ["pr", "create", "-fT", "/tmp/x"],
+      ["pr", "create", "--recover", "/tmp/x"], ["pr", "create", "--recover=/tmp/x"]]) {
+      expect(() => validateCommand("gh", a as string[]), JSON.stringify(a)).toThrow(/COMMAND_BLOCKED/);
+    }
+    expect(validateCommand("gh", ["pr", "create", "-t", "title", "-b", "body"]).gh).toBe(true);
+    expect(validateCommand("gh", ["pr", "create", "--title", "Fix bug", "--body", "- Fix crash\n- Test added"]).gh).toBe(true);
+    expect(validateCommand("gh", ["pr", "view", "-t", "{{.title}}"]).gh).toBe(true);
+    expect(validateCommand("gh", ["pr", "view", "--template", "{{.title}}"]).gh).toBe(true);
+    expect(validateCommand("gh", ["pr", "list", "--template", "{{.title}}"]).gh).toBe(true);
+
+    expect(validateCommand("git", ["push", "origin", "wt/feat"])).toEqual({ keepHome: true, gh: false, git: true });
+    for (const b of ["feat/model-picker-redesign", "fix/null-guard", "docs/sync-skill", "chore/deps", "refactor/menu", "perf/list", "test/x", "wt/feat"]) {
+      expect(validateCommand("git", ["push", "origin", b]).keepHome).toBe(true);
+    }
+    expect(validateCommand("git", ["push", "origin", "demo/x"], ["demo"]).keepHome).toBe(true);
+    expect(() => validateCommand("git", ["push", "origin", "feat/x"], ["demo"])).toThrow(/COMMAND_BLOCKED/);
+    expect(() => new JobManager(["UPPER"])).toThrow(/COMMAND_INVALID/);
+    expect(() => new JobManager([])).toThrow(/COMMAND_INVALID/);
+
+    // git global options before subcommand must never bypass the push check
+    for (const a of [
+      [],
+      ["--no-pager", "push", "--force", "origin", "main"],
+      ["-C", "_worktrees/feat", "push", "origin", "wt/feat"],
+      ["--git-dir=/tmp/x", "status"],
+      ["push"], ["push", "origin"], ["push", "origin", "main"], ["push", "origin", "master"],
+      ["push", "origin", "develop"], ["push", "origin", "release-1"], ["push", "origin", "feature/x"],
+      ["push", "origin", "feat/model-picker-redesign", "--force"],
+      ["push", "--force", "origin", "wt/feat"], ["push", "origin", "wt/feat:main"], ["push", "origin", "wt/../x"],
+      ["push", "origin", "wt/a..b"],
+      ["push", "upstream", "wt/feat"], ["fetch"], ["remote", "-v"], ["pull"], ["config", "user.email"],
+    ]) {
+      expect(() => validateCommand("git", a as string[]), JSON.stringify(a)).toThrow(/COMMAND_BLOCKED/);
+    }
+
+    // rg/grep ignore-bypass flags blocked before `--`, allowed as literal pattern after `--`
+    for (const [cmd, a] of [
+      ["rg", ["--hidden", "secret"]],
+      ["rg", ["--no-ignore", "secret"]],
+      ["rg", ["--no-ignore-vcs", "secret"]],
+      ["rg", ["-u", "secret"]],
+      ["rg", ["-iu", "secret"]],
+      ["rg", ["-.", "secret"]],
+      ["grep", ["--hidden", "secret"]],
+      ["egrep", ["--hidden", "secret"]],
+      ["fgrep", ["--no-ignore", "secret"]],
+    ]) {
+      expect(() => validateCommand(cmd as string, a as string[]), JSON.stringify([cmd, a])).toThrow(/COMMAND_BLOCKED/);
+    }
+    expect(validateCommand("rg", ["-n", "foo"]).git).toBe(false);
+    expect(validateCommand("rg", ["--", "-u"]).git).toBe(false);
+
+    // standalone git-* plumbing helpers and dash-prefixed commands must be blocked
+    for (const c of ["git-config", "/usr/libexec/git-core/git-config", "git-remote", "git-push", "GIT-CONFIG"]) {
+      expect(() => validateCommand(c, []), c).toThrow(/COMMAND_BLOCKED/);
+    }
+    expect(() => validateCommand("--", ["sh"])).toThrow(/COMMAND_INVALID/);
+    expect(() => validateCommand("-n", ["0", "sh"])).toThrow(/COMMAND_INVALID/);
+
+    for (const b of ["curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "openssl"]) {
+      expect(() => validateCommand(b, [])).toThrow(/COMMAND_BLOCKED/);
+    }
+    for (const [c, a] of [["env", ["curl", "https://x"]], ["find", [".", "-exec", "curl"]],
+      ["xargs", ["curl"]], ["nice", ["curl"]], ["nohup", ["curl"]], ["osascript", ["-e", "1"]], ["expect", ["x"]]]) {
+      expect(() => validateCommand(c, a as string[])).toThrow(/COMMAND_BLOCKED/);
+    }
+    expect(() => validateCommand("/usr/bin/CURL", ["--version"])).toThrow(/COMMAND_BLOCKED/);
+    expect(() => validateCommand("/usr/bin/GIT", ["push", "origin", "main"])).toThrow(/COMMAND_BLOCKED/);
+    expect(validateCommand("/usr/bin/GIT", ["push", "origin", "wt/feat"]).keepHome).toBe(true);
+    delete process.env.GH_TOKEN;
+    expect(() => validateCommand("/usr/bin/Gh", ["pr", "view"])).toThrow(/GH_TOKEN/);
+    process.env.GH_TOKEN = "github_pat_testtoken1234567890";
+    expect(validateCommand("/usr/bin/Gh", ["pr", "view"]).gh).toBe(true);
+    restore();
+  });
+
+  it("job env: HOME redirected to temp dir, GH_TOKEN only for gh, clean of bridge secrets", () => {
+    process.env.GH_TOKEN = "github_pat_testtoken1234567890";
+    process.env.BRIDGE_INTERNAL_SECRET = "topsecret";
+    const gh = jobEnv({ keepHome: false, gh: true, git: false }, "/tmp/mcp-job-x");
+    expect(gh.HOME).toBe("/tmp/mcp-job-x");
+    expect(gh.GH_TOKEN).toBe("github_pat_testtoken1234567890");
+    expect(gh.BRIDGE_INTERNAL_SECRET).toBeUndefined();
+    const push = jobEnv({ keepHome: true, gh: false, git: true }, "/tmp/mcp-job-x");
+    expect(push.HOME).toBe(process.env.HOME);
+    expect(push.GH_TOKEN).toBeUndefined();
+    const plain = jobEnv({ keepHome: false, gh: false, git: false }, "/tmp/mcp-job-x");
+    expect(plain.HOME).toBe("/tmp/mcp-job-x");
+    expect(plain.GH_TOKEN).toBeUndefined();
+    const gitJob = jobEnv({ keepHome: false, gh: false, git: true }, "/tmp/mcp-job-x");
+    expect(gitJob.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(gitJob.GH_TOKEN).toBeUndefined();
+    delete process.env.BRIDGE_INTERNAL_SECRET;
+    delete process.env.GH_TOKEN;
+  });
+
+  it("sanctioned push reaches the remote; other branches are refused", async () => {
+    const repo = fs.mkdtempSync(path.join(tmp, "push-repo-"));
+    const bare = fs.mkdtempSync(path.join(tmp, "push-bare-"));
+    const g = (...a: string[]) => { execFileSync("git", a, { cwd: repo, stdio: "ignore" }); };
+    execFileSync("git", ["init", "-q", "--bare", bare]);
+    g("init", "-q", "-b", "main");
+    g("config", "user.email", "t@t"); g("config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "f.txt"), "1\n");
+    g("add", "."); g("commit", "-q", "-m", "init");
+    g("remote", "add", "origin", bare);
+    await gitWrite(repo, { action: "worktree_add", worktree_name: "ship" });
+    fs.writeFileSync(path.join(repo, "_worktrees", "ship", "s.txt"), "s\n");
+    await gitWrite(repo, { action: "add", worktree_name: "ship", paths: ["s.txt"] });
+    await gitWrite(repo, { action: "commit", worktree_name: "ship", message: "ship it" });
+    const s = await jobs.start({ root: repo, command: "git", args: ["push", "origin", "wt/ship"], wait_seconds: 10 });
+    expect(s.status).toBe("completed");
+    const branches = execFileSync("git", ["-C", bare, "branch", "--list", "wt/ship"], { encoding: "utf8" });
+    expect(branches).toContain("wt/ship");
+    await expect(jobs.start({ root: repo, command: "git", args: ["push", "origin", "main"] })).rejects.toThrow(/COMMAND_BLOCKED/);
+  });
+
+  it("prunes expired finished jobs, orphan temp dirs, and expired/excess backups without touching active/unrelated/symlinked entries", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(tmp, "job-prune-"));
+    const jm = new JobManager(undefined, tempRoot);
+    try {
+      const finished = await jm.start({ root: ws, command: "node", args: ["-e", "console.log('ok')"], wait_seconds: 5 });
+      const running = await jm.start({ root: ws, command: "node", args: ["-e", "setInterval(()=>{},1000)"] });
+
+      // orphan old dir (valid uuid shape), orphan fresh dir, unrelated dir, and symlink
+      const oldOrphan = path.join(tempRoot, "mcp-job-11111111-1111-4111-8111-111111111111");
+      const freshOrphan = path.join(tempRoot, "mcp-job-22222222-2222-4222-8222-222222222222");
+      const unrelated = path.join(tempRoot, "mcp-job-custom-keep");
+      const symlinkTarget = fs.mkdtempSync(path.join(tmp, "sym-target-"));
+      const symlinkOrphan = path.join(tempRoot, "mcp-job-33333333-3333-4333-8333-333333333333");
+      fs.mkdirSync(oldOrphan);
+      fs.mkdirSync(freshOrphan);
+      fs.mkdirSync(unrelated);
+      fs.symlinkSync(symlinkTarget, symlinkOrphan);
+      const oldDate = new Date(Date.now() - 10_000);
+      fs.utimesSync(oldOrphan, oldDate, oldDate);
+
+      // prune with ttl=5000ms at "now + 6000ms" so finished job and oldOrphan expire,
+      // while running job & freshOrphan (mtime inside ttl window) stay intact
+      const futureNow = Date.now() + 6000;
+      const freshDate = new Date(futureNow - 1000);
+      fs.utimesSync(freshOrphan, freshDate, freshDate);
+      const res = jm.prune(5000, futureNow);
+      expect(res.prunedJobs).toBe(1);
+      expect(res.prunedTempDirs).toBe(1);
+      expect(fs.existsSync(finished.temp_dir)).toBe(false);
+      expect(fs.existsSync(oldOrphan)).toBe(false);
+      expect(fs.existsSync(running.temp_dir)).toBe(true);
+      expect(fs.existsSync(freshOrphan)).toBe(true);
+      expect(fs.existsSync(unrelated)).toBe(true);
+      expect(fs.existsSync(symlinkTarget)).toBe(true);
+      expect(jm.list().jobs.map((j) => j.job_id)).toEqual([running.job_id]);
+    } finally {
+      await jm.stopAll();
+    }
+
+    // backup pruning: expired by TTL, capped by maxFiles, never deletes non-backup files or symlinks
+    const bdir = fs.mkdtempSync(path.join(tmp, "bprune-"));
+    const nowMs = Date.now();
+    const mk = (name: string, ageMs: number) => {
+      const f = path.join(bdir, name);
+      fs.writeFileSync(f, "x");
+      const d = new Date(nowMs - ageMs);
+      fs.utimesSync(f, d, d);
+      return f;
+    };
+    const expired = mk("2026-12-01T00-00-00-000Z_aaaaaaaa_a.txt", 10_000);
+    const keepOldest = mk("2026-12-20T00-00-00-000Z_bbbbbbbb_b.txt", 3_000);
+    const keepMid = mk("2026-12-20T01-00-00-000Z_cccccccc_c.txt", 2_000);
+    const keepNewest = mk("2026-12-20T02-00-00-000Z_dddddddd_d.txt", 1_000);
+    const userNote = mk("README.txt", 10_000);
+    const symFile = path.join(bdir, "2026-12-01T00-00-00-000Z_eeeeeeee_link.txt");
+    fs.symlinkSync(outside, symFile);
+
+    const br = pruneBackups(bdir, { ttlMs: 5_000, maxFiles: 2, now: nowMs });
+    expect(br.pruned).toBe(2); // expired + keepOldest (trimmed to maxFiles=2)
+    expect(fs.existsSync(expired)).toBe(false);
+    expect(fs.existsSync(keepOldest)).toBe(false);
+    expect(fs.existsSync(keepMid)).toBe(true);
+    expect(fs.existsSync(keepNewest)).toBe(true);
+    expect(fs.existsSync(userNote)).toBe(true);
+    expect(fs.readFileSync(outside, "utf8")).toBe("outside");
+  });
+});
+
+describe("6. split git_read & git_write sandbox", () => {
+  const repo = fs.mkdtempSync(path.join(tmp, "repo-"));
+  beforeAll(() => {
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: repo, stdio: "ignore" });
+    g("init", "-q", "-b", "main");
+    g("config", "user.email", "t@t"); g("config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "f.txt"), "1\n");
+    g("add", "."); g("commit", "-q", "-m", "init");
+  });
+
+  it("supports worktree-targeted git_read (status/diff/staged/log/show) and git_write lifecycle", async () => {
+    expect((await gitRead(repo, { action: "status" })).stdout).toContain("main");
+    await gitWrite(repo, { action: "worktree_add", worktree_name: "feat" });
+    const wt = path.join(repo, "_worktrees", "feat");
+    fs.writeFileSync(path.join(wt, "f.txt"), "2\n");
+    fs.writeFileSync(path.join(wt, "new.txt"), "n\n");
+
+    // git_read with worktree_name actually inspects the worktree, NOT main repo
+    expect((await gitRead(repo, { action: "diff" })).stdout).toBe("");
+    const wtDiff = await gitRead(repo, { action: "diff", worktree_name: "feat" });
+    expect(wtDiff.stdout).toContain("+2");
+    const wtStatus = await gitRead(repo, { action: "status", worktree_name: "feat" });
+    expect(wtStatus.stdout).toContain("wt/feat");
+    expect(wtStatus.stdout).toContain("new.txt");
+
+    // passing _worktrees/<name>/ prefix or "." in add paths gives a clear PATH_INVALID error; diff "." works
+    await expect(gitWrite(repo, { action: "add", worktree_name: "feat", paths: ["_worktrees/feat/new.txt"] }))
+      .rejects.toThrow(/PATH_INVALID/);
+    await expect(gitWrite(repo, { action: "add", worktree_name: "feat", paths: ["."] }))
+      .rejects.toThrow(/PATH_INVALID/);
+    expect((await gitRead(repo, { action: "diff", worktree_name: "feat", paths: ["."] })).stdout).toContain("+2");
+    expect((await gitRead(repo, { action: "show", worktree_name: "feat", ref: "", stat_only: true })).stdout).toContain("init");
+
+    await gitWrite(repo, { action: "add", worktree_name: "feat", paths: ["f.txt", "new.txt"] });
+    const staged = await gitRead(repo, { action: "diff", worktree_name: "feat", staged: true, stat_only: true });
+    expect(staged.stdout).toContain("new.txt");
+
+    await gitWrite(repo, { action: "commit", worktree_name: "feat", message: "add new" });
+    const wtLog = await gitRead(repo, { action: "log", worktree_name: "feat", limit: 5 });
+    expect(wtLog.stdout).toContain("add new");
+    const wtShow = await gitRead(repo, { action: "show", worktree_name: "feat", stat_only: true });
+    expect(wtShow.stdout).toContain("new.txt");
+
+    expect((await gitRead(repo, { action: "worktree_list" })).stdout).toContain("_worktrees/feat");
+    await gitWrite(repo, { action: "worktree_remove", worktree_name: "feat" });
+    await expect(gitRead(repo, { action: "status", worktree_name: "feat" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
+  });
+
+  it("throws GIT_FAILED on git command error and hard-blocks unsafe actions/paths", async () => {
+    await expect(gitRead(repo, { action: "show", ref: "nonexistentref999" })).rejects.toThrow(/GIT_FAILED/);
+    for (const action of ["push", "remote", "fetch", "pull", "config", "-c"]) {
+      await expect(gitRead(repo, { action: action as never })).rejects.toThrow(/GIT_BLOCKED/);
+      await expect(gitWrite(repo, { action: action as never, worktree_name: "x" })).rejects.toThrow(/GIT_BLOCKED/);
+    }
+    await expect(gitRead(repo, { action: "diff", ref: "--no-index" })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitWrite(repo, { action: "worktree_add", worktree_name: "../escape" })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitWrite(repo, { action: "worktree_add", worktree_name: "a..b" })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitWrite(repo, { action: "add", worktree_name: "x", paths: ["--contents"] })).rejects.toThrow(/WORKTREE_NOT_FOUND|GIT_BLOCKED/);
+    // pathspec magic like `:(top).env` must never bypass secret-path checks
+    await expect(gitRead(repo, { action: "diff", paths: [":(top).env"] })).rejects.toThrow(/GIT_BLOCKED/);
+    // plain directory under _worktrees/ (without real git worktree .git file) must NOT write to main repo
+    fs.mkdirSync(path.join(repo, "_worktrees", "fake"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "_worktrees", "fake", "pwn.txt"), "pwn\n");
+    await expect(gitWrite(repo, { action: "add", worktree_name: "fake", paths: ["pwn.txt"] })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
+    await expect(gitWrite(repo, { action: "commit", worktree_name: "fake", message: "pwn" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
+    await expect(gitRead(repo, { action: "status", worktree_name: "fake" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
+    fs.rmSync(path.join(repo, "_worktrees", "fake"), { recursive: true, force: true });
+    fs.mkdirSync(path.join(repo, "_worktrees"), { recursive: true });
+    fs.symlinkSync(tmp, path.join(repo, "_worktrees", "linked"));
+    await expect(gitWrite(repo, { action: "worktree_add", worktree_name: "linked" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE|GIT_BLOCKED/);
+  });
+});
+
+describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
+  it("401 without token; full OAuth + initialize + tools/list + annotations + read_file", async () => {
+    const bridge = createBridge({ workspaceRoot: ws, publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-jobs"), port: 0 });
+    await bridge.listen();
+    const addr = bridge.server.address() as { port: number };
+    const o = `http://127.0.0.1:${addr.port}`;
+    try {
+      const unauth = await fetch(o + P + "/mcp", { method: "POST", body: "{}" });
+      expect(unauth.status).toBe(401);
+      for (const bare of ["/mcp", "/oauth/register", "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server"]) {
+        expect((await fetch(o + bare, { method: bare === "/oauth/register" ? "POST" : "GET" })).status, bare).toBe(404);
+      }
+      const asm = await (await fetch(`${o}/.well-known/oauth-authorization-server${P}`)).json();
+      expect(asm.token_endpoint).toBe(`${BASE}${P}/oauth/token`);
+      const prm = await (await fetch(`${o}/.well-known/oauth-protected-resource${P}/mcp`)).json();
+      expect(prm.resource).toBe(`${BASE}${P}/mcp`);
+      expect(unauth.headers.get("www-authenticate")).toContain(`${BASE}/.well-known/oauth-protected-resource${P}/mcp`);
+
+      const reg = await (await fetch(o + P + "/oauth/register", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+      })).json();
+      const verifier = "z".repeat(50);
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const g = await fetch(`${o}${P}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256" })}`);
+      const cookie = g.headers.get("set-cookie")!.split(";")[0];
+      const html = await g.text();
+      const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+      const p = await fetch(o + P + "/oauth/authorize", {
+        method: "POST", redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+        body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve" }),
+      });
+      const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
+      const tok = await (await fetch(o + P + "/oauth/token", {
+        method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: reg.client_id }),
+      })).json();
+
+      const rpc = (body: unknown, sid?: string) => fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${tok.access_token}`, ...(sid ? { "mcp-session-id": sid } : {}) },
+        body: JSON.stringify(body),
+      });
+      const parse = async (r: Response) => {
+        const t = await r.text();
+        const m = /^event: message\ndata: (.*)$/m.exec(t);
+        return JSON.parse(m ? m[1] : t);
+      };
+
+      const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+      expect(init.status).toBe(200);
+      const sid = init.headers.get("mcp-session-id")!;
+      await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+
+      const listBody = await parse(await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid));
+      const tools = listBody.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }; inputSchema: { properties?: Record<string, { description?: string }> } }>;
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      const expectedTools = [
+        "list_projects", "list_dir", "read_file", "search_text",
+        "edit_file", "edit_files", "create_file",
+        "git_read", "git_write",
+        "job_start", "job_status", "job_list", "job_stop",
+      ];
+      expect(tools.map((t) => t.name).sort()).toEqual([...expectedTools].sort());
+      // verify annotations match read-only vs reversible vs destructive gates
+      for (const ro of ["list_projects", "list_dir", "read_file", "search_text", "git_read", "job_status", "job_list"]) {
+        expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+      }
+      for (const rw of ["edit_file", "edit_files", "create_file"]) {
+        expect(byName.get(rw)?.annotations, rw).toMatchObject({ readOnlyHint: false, destructiveHint: false });
+      }
+      for (const d of ["git_write", "job_start", "job_stop"]) {
+        expect(byName.get(d)?.annotations, d).toBeUndefined();
+      }
+      // every top-level parameter across all tools must have a non-empty description
+      for (const t of tools) {
+        for (const [k, prop] of Object.entries(t.inputSchema.properties ?? {})) {
+          expect(prop.description, `${t.name}.${k}`).toBeTruthy();
+        }
+      }
+
+      const readRes = await parse(await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_file", arguments: { path: "a.txt", project: "default" } } }, sid));
+      const rawText = readRes.result.content[0].text as string;
+      expect(rawText.includes("\n")).toBe(false); // compact JSON
+      expect(JSON.parse(rawText).content).toBe("1|hello\n2|world");
+
+      const nosid = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+      expect(nosid.status).toBe(400);
+    } finally {
+      await bridge.close();
+    }
+  }, 20000);
+});
+
+describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
+  it("routes tools by project param; unknown project and escapes are rejected", async () => {
+    const bridge = createBridge({
+      workspaceRoot: ws, workspaceRoots: { proj2: ws2 },
+      publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e-mp"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-mp-jobs"), port: 0,
+    });
+    await bridge.listen();
+    const addr = bridge.server.address() as { port: number };
+    const o = `http://127.0.0.1:${addr.port}`;
+    try {
+      const reg = await (await fetch(o + P + "/oauth/register", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+      })).json();
+      const verifier = "m".repeat(50);
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const g = await fetch(`${o}${P}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256" })}`);
+      const cookie = g.headers.get("set-cookie")!.split(";")[0];
+      const html = await g.text();
+      const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+      const p = await fetch(o + P + "/oauth/authorize", {
+        method: "POST", redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+        body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve" }),
+      });
+      const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
+      const tok = await (await fetch(o + P + "/oauth/token", {
+        method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: reg.client_id }),
+      })).json();
+
+      const rpc = (body: unknown, sid?: string) => fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${tok.access_token}`, ...(sid ? { "mcp-session-id": sid } : {}) },
+        body: JSON.stringify(body),
+      });
+      const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+      expect(init.status).toBe(200);
+      const sid = init.headers.get("mcp-session-id")!;
+      await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+      const parse = async (r: Response) => {
+        const t = await r.text();
+        const m = /^event: message\ndata: (.*)$/m.exec(t);
+        return JSON.parse(m ? m[1] : t);
+      };
+      const call = async (id: number, name: string, args: unknown) =>
+        (await parse(await rpc({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }, sid))).result;
+
+      const lp = JSON.parse((await call(2, "list_projects", {})).content[0].text) as { projects: Array<{ name: string; is_default: boolean }> };
+      expect(lp.projects).toEqual([
+        { name: "default", is_default: true },
+        { name: "proj2", is_default: false },
+      ]);
+
+      const d = await call(3, "read_file", { path: "a.txt", project: "default" });
+      expect(JSON.parse(d.content[0].text).content).toBe("1|hello\n2|world");
+
+      const r2 = await call(4, "read_file", { path: "other.txt", project: "proj2" });
+      expect(JSON.parse(r2.content[0].text).content).toBe("1|second workspace");
+
+      const bad = await call(5, "read_file", { path: "other.txt", project: "nope" });
+      expect(bad.isError).toBe(true);
+      expect(JSON.parse(bad.content[0].text).code).toBe("PROJECT_NOT_FOUND");
+
+      const esc = await call(6, "create_file", { path: "../escape.txt", project: "proj2", content: "x" });
+      expect(JSON.parse(esc.content[0].text).code).toBe("PATH_OUTSIDE_WORKSPACE");
+      expect(fs.existsSync(path.join(tmp, "escape.txt"))).toBe(false);
+
+      // single round-trip job_start with wait_seconds + job_list
+      const js = JSON.parse((await call(7, "job_start", {
+        project: "proj2",
+        command: "node",
+        args: ["-e", "console.log(process.cwd())"],
+        wait_seconds: 5,
+      })).content[0].text) as { job_id: string; status: string; log_tail: string };
+      expect(js.status).toBe("completed");
+      expect(js.log_tail).toBe(fs.realpathSync.native(ws2));
+
+      const jl = JSON.parse((await call(8, "job_list", {})).content[0].text) as { jobs: Array<{ job_id: string }> };
+      expect(jl.jobs.some((j) => j.job_id === js.job_id)).toBe(true);
+
+      const secret = await call(9, "read_file", { path: ".env", project: "proj2" });
+      expect(JSON.parse(secret.content[0].text).code).toBe("PATH_FORBIDDEN");
+      const sym = await call(10, "read_file", { path: "link2.txt", project: "proj2" });
+      expect(JSON.parse(sym.content[0].text).code).toBe("PATH_OUTSIDE_WORKSPACE");
+
+      // list_dir with omitted path defaults to "."
+      const ld = await call(11, "list_dir", { project: "proj2" });
+      expect(ld.content[0].text).toContain("other.txt");
+
+      const st = await call(12, "search_text", { project: "proj2", query: "second" });
+      expect(JSON.parse(st.content[0].text).matches).toEqual([{ path: "other.txt", line: 1, text: "second workspace" }]);
+
+      const gs = await call(13, "git_read", { action: "status", project: "proj2" });
+      expect(gs.isError).toBeUndefined();
+
+      const emptyProj = await call(14, "read_file", { path: "other.txt", project: "" });
+      expect(JSON.parse(emptyProj.content[0].text).code).toBe("PROJECT_NOT_FOUND");
+    } finally {
+      await bridge.close();
+    }
+  }, 20000);
+
+  it("createBridge rejects bad names and missing dirs at startup", () => {
+    const cfg = { workspaceRoot: ws, publicBaseUrl: BASE, pathSecret: S, port: 0 } as const;
+    expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v1"), workspaceRoots: { "bad/name": ws2 } })).toThrow(/workspace root name/);
+    expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v2"), workspaceRoots: { ghost: path.join(tmp, "no-such-dir") } })).toThrow();
+  });
+});
