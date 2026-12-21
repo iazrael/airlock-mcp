@@ -1,4 +1,4 @@
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,8 +10,9 @@ import { JobManager } from "../src/jobs/jobManager.js";
 import { gitRead } from "../src/tools/gitTools.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-test-"));
-const jobs = new JobManager(undefined, root);
+const jobs = new JobManager(undefined, root, path.join(root, "job-homes"));
 const server = createMcpServer({ root, roots: { default: root }, jobs, backupDir: path.join(root, "backup") });
+fs.mkdirSync(path.join(root, "backup"));
 const client = new Client({ name: "test", version: "1" });
 const [a, b] = InMemoryTransport.createLinkedPair();
 await server.connect(b);
@@ -29,7 +30,16 @@ async function call(name: string, args: Record<string, unknown>) {
 it("keeps expressions searchable and credentials masked in source and patches", async () => {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
   git("init", "-q");
-  const lines = ["bypassPermissions: 2,", "issueSessionToken(botId: string, ...)", "filter(([key]) => ...)", "tokenUsage = current.tokenUsage"];
+  const lines = [
+    "bypassPermissions: true,",
+    "issueSessionToken(botId: string, ...)",
+    "Object.entries(value).filter(([key]) => key !== 'id')",
+    "tokenUsage = current.tokenUsage",
+    'tokenize = "unicode61"',
+    "fields[key] = value",
+    "compatibilityKey: compose(x),",
+    "dedupeKey: key,",
+  ];
   fs.writeFileSync(path.join(root, "code.ts"), [...lines, '  password: "private-value"', 'password: >', '  private-value', 'password: "private-value"', 'const apiKey = "private-value"'].join("\n"));
   git("add", "-N", "code.ts");
   for (const text of [(await call("read_file", { path: "code.ts" })).content, (await gitRead(root, { action: "diff" })).stdout]) {
@@ -37,6 +47,18 @@ it("keeps expressions searchable and credentials masked in source and patches", 
     expect(text).not.toContain("private-value");
   }
   expect((await call("search_text", { query: "current.tokenUsage" })).matches).toHaveLength(1);
+});
+
+it("keeps package metadata and dependency versions visible while redacting credentials", async () => {
+  const token = "ghp_" + "A".repeat(30);
+  const manifest = ['{', `  "keywords": ["agent", "${token}"],`, '  "dependencies": {',
+    '    "jsonwebtoken": "^9.0.0"', '  },', '  "apiKey": "private-value"', '}'].join("\n");
+  fs.writeFileSync(path.join(root, "package.json"), manifest);
+  const { content } = await call("read_file", { path: "package.json" });
+  expect(content).toContain('"keywords": ["agent", "[已打码]"]');
+  expect(content).not.toContain(token);
+  expect(content).toContain('"jsonwebtoken": "^9.0.0"');
+  expect(content).not.toContain("private-value");
 });
 
 it("isolates cwd, applies nested ignore rules and reports individual read errors", async () => {
@@ -123,4 +145,169 @@ it("edits only the selected directory and refuses sibling writes", async () => {
   expect((await call("read_file", { cwd, path: "index.ts" })).content).toBe("1|three");
   expect((await call("edit_file", { cwd, path: "../index.ts", old_text: "main", new_text: "wrong" })).code).toBe("PATH_OUTSIDE_WORKSPACE");
   expect(fs.readFileSync(path.join(root, "index.ts"), "utf8")).toBe("main");
+});
+
+it("anchors ordered edits to inclusive line ranges", async () => {
+  fs.writeFileSync(path.join(root, "range.txt"), "repeat\r\nrepeat\r\nlast");
+  const result = await call("edit_files", { edits: [
+    { path: "range.txt", old_text: "repeat", new_text: "a\r\nb", start_line: 1, end_line: 1 },
+    { path: "range.txt", old_text: "repeat", new_text: "changed", start_line: 3, end_line: 3 },
+  ] });
+  expect(result.applied_edits).toBe(2);
+  const outside = await call("edit_file", { path: "range.txt", old_text: "changed\r\nlast", new_text: "oops", end_line: 3 });
+  expect(outside.code).toBe("REPLACEMENT_COUNT_MISMATCH");
+  expect(fs.readFileSync(path.join(root, "range.txt"), "utf8")).toBe("a\r\nb\r\nchanged\r\nlast");
+});
+
+it("filters redacted job logs with a case-insensitive regex", async () => {
+  const job = await jobs.start({ root, command: process.execPath, args: ["-e", 'console.log(["FAIL", "ok", "error TS"].join("\\n"))'], wait_seconds: 3 });
+  const out = await call("job_log", { job_id: job.job_id, query: "fail|error ts", is_regex: true, case_sensitive: false });
+  expect(out.lines.map((line: { line: number }) => line.line)).toEqual([1, 3]);
+  expect((await call("job_log", { job_id: job.job_id, query: "[", is_regex: true })).code).toBe("INVALID_REGEX");
+});
+
+it("passes only explicitly allowed environment variables into jobs", async () => {
+  const base = { command: process.execPath, args: ["-e", "console.log(process.env.NODE_ENV)"], wait_seconds: 3 };
+  expect((await call("job_start", { ...base, env: { NODE_ENV: "test-airlock" } })).log_tail).toBe("test-airlock");
+  expect((await call("job_start", { ...base, env: { NODE_OPTIONS: "" } })).code).toBe("ENV_NOT_ALLOWED");
+});
+
+it("backs up one regular file before deleting it and rejects unsafe targets", async () => {
+  const file = path.join(root, "to-delete.txt");
+  fs.writeFileSync(file, "keep in backup");
+  fs.symlinkSync(file, path.join(root, "delete-link"));
+  expect((await call("delete_file", { path: "delete-link" })).code).toBe("PATH_FORBIDDEN");
+  expect((await call("delete_file", { path: "to-delete.txt", expected_sha256: "0".repeat(64) })).code).toBe("CONTENT_CHANGED");
+  const result = await call("delete_file", { path: "to-delete.txt" });
+  expect(fs.existsSync(file)).toBe(false);
+  expect(fs.readFileSync(result.backup_path, "utf8")).toBe("keep in backup");
+});
+
+it("tracks an asynchronous git push and checks the exact origin branch head", async () => {
+  const repo = path.join(root, "push-repo");
+  const remote = path.join(root, "push-origin.git");
+  fs.mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" }).toString().trim();
+  git("init", "-q");
+  git("init", "--bare", "-q", remote);
+  git("checkout", "-qb", "feat/async");
+  git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base");
+  const fetchRemote = path.join(root, "fetch-origin.git");
+  git("init", "--bare", "-q", fetchRemote);
+  git("remote", "add", "origin", fetchRemote);
+  git("remote", "set-url", "--push", "origin", remote);
+  fs.writeFileSync(path.join(remote, "hooks", "pre-receive"), "#!/bin/sh\necho push >> push-count\nsleep 2\n", { mode: 0o755 });
+  const query = { action: "remote_head", branch: "feat/async", cwd: "push-repo" };
+  expect((await call("git_read", query)).remote_sha).toBeNull();
+  const schedule = globalThis.setTimeout;
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, delay, ...args) =>
+    schedule(handler, delay === 20_000 ? 100 : delay, ...args));
+  let push;
+  try {
+    push = await call("git_push", { cwd: "push-repo", branch: "feat/async", set_upstream: true });
+    expect(timer.mock.calls.some(([, delay]) => delay === 20_000)).toBe(true);
+  } finally {
+    timer.mockRestore();
+  }
+  expect(push.status).toBe("running");
+  const done = await call("job_status", { job_id: push.job_id, wait_seconds: 5 });
+  expect(done.status).toBe("completed");
+  expect(fs.readFileSync(path.join(remote, "push-count"), "utf8")).toBe("push\n");
+  const sha = git("rev-parse", "HEAD");
+  expect(await call("git_read", query)).toMatchObject({ local_sha: sha, remote_sha: sha, matches: true });
+  expect(git("rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/feat/async");
+  const fast = await call("git_push", { cwd: "push-repo", branch: "feat/async" });
+  expect(fast).toMatchObject({ stdout: "", stderr: expect.stringContaining("Everything up-to-date") });
+  expect(fast.job_id).toBeUndefined();
+  expect((await call("git_push", { cwd: "push-repo", branch: "feat/missing" })).code).toBe("GIT_FAILED");
+  git("branch", "feat/timeout");
+  expect((await call("git_push", { cwd: "push-repo", branch: "feat/timeout", timeout_seconds: 1 })).code).toBe("GIT_TIMEOUT");
+  const explicit = await call("git_push", { cwd: "push-repo", branch: "feat/async", wait_seconds: 0 });
+  expect(explicit.status).toBe("running");
+  expect((await call("job_status", { job_id: explicit.job_id, wait_seconds: 5 })).status).toBe("completed");
+  git("remote", "set-url", "--add", "--push", "origin", fetchRemote);
+  expect(await call("git_read", query)).toMatchObject({ remote_sha: null, remote_shas: [sha, null], matches: false });
+  git("remote", "set-url", "--delete", "--push", "origin", fetchRemote);
+  git("config", `url.${fetchRemote}.insteadOf`, remote);
+  git("config", `url.${path.join(root, "other.git")}.insteadOf`, fetchRemote);
+  expect((await call("git_read", query)).code).toBe("GIT_URL_REWRITE");
+  expect((await call("git_push", { cwd: "push-repo", branch: "main", wait_seconds: 0 })).code).toBe("GIT_BLOCKED");
+}, 10_000);
+
+it("previews a single edit with before and after line ranges, then reports the same locations on write", async () => {
+  const file = path.join(root, "preview-single.txt");
+  const original = "head\r\nitem\r\nitem\r\ntail";
+  fs.writeFileSync(file, original);
+  const args = {
+    path: "preview-single.txt", old_text: "item\r\n", new_text: "first\r\nsecond\r\n",
+    expected_replacements: 2, start_line: 2, end_line: 3,
+  };
+  const backupsBefore = fs.readdirSync(path.join(root, "backup"));
+  const preview = await call("edit_file", { ...args, dry_run: true });
+  const changes = [
+    { before: { start_line: 2, end_line: 2 }, after: { start_line: 2, end_line: 3 } },
+    { before: { start_line: 3, end_line: 3 }, after: { start_line: 4, end_line: 5 } },
+  ];
+  expect(preview).toMatchObject({
+    dry_run: true, replacements: 2, changes,
+    preview: { old_text: args.old_text, new_text: args.new_text, truncated: false },
+  });
+  expect(preview.backup_path).toBeUndefined();
+  expect(fs.readFileSync(file, "utf8")).toBe(original);
+  expect(fs.readdirSync(path.join(root, "backup"))).toEqual(backupsBefore);
+
+  const applied = await call("edit_file", args);
+  expect(applied).toMatchObject({ replacements: 2, changes });
+  expect(fs.existsSync(applied.backup_path)).toBe(true);
+  expect(fs.readFileSync(file, "utf8")).toBe("head\r\nfirst\r\nsecond\r\nfirst\r\nsecond\r\ntail");
+});
+
+it("previews ordered batch edits without writing and reports step-by-step positions", async () => {
+  const file = path.join(root, "preview-batch.txt");
+  fs.writeFileSync(file, "head\nremove\ntail\n");
+  const edits = [
+    { path: "preview-batch.txt", old_text: "head", new_text: "start\nhead" },
+    { path: "preview-batch.txt", old_text: "remove\n", new_text: "", start_line: 3, end_line: 3 },
+  ];
+  const backupsBefore = fs.readdirSync(path.join(root, "backup"));
+  const preview = await call("edit_files", { edits, dry_run: true });
+  expect(preview).toMatchObject({
+    dry_run: true, applied_edits: 0, files_modified: 0, planned_edits: 2, files_to_modify: 1,
+    edit_results: [
+      { changes: [{ before: { start_line: 1, end_line: 1 }, after: { start_line: 1, end_line: 2 } }] },
+      { changes: [{ before: { start_line: 3, end_line: 3 }, after: { start_line: 3, end_line: 3 } }],
+        preview: { old_text: "remove\n", new_text: "", truncated: false } },
+    ],
+  });
+  expect(preview.results[0].backup_path).toBeUndefined();
+  expect((await call("edit_files", { edits: [...edits, { ...edits[1] }], dry_run: true })).code)
+    .toBe("REPLACEMENT_COUNT_MISMATCH");
+  expect(fs.readFileSync(file, "utf8")).toBe("head\nremove\ntail\n");
+  expect(fs.readdirSync(path.join(root, "backup"))).toEqual(backupsBefore);
+
+  const applied = await call("edit_files", { edits });
+  expect(applied).toMatchObject({
+    applied_edits: 2, files_modified: 1,
+    edit_results: [
+      { changes: preview.edit_results[0].changes },
+      { changes: preview.edit_results[1].changes },
+    ],
+  });
+  expect(fs.readFileSync(file, "utf8")).toBe("start\nhead\ntail\n");
+});
+
+
+it("bounds reported ranges and masks credential literals in preview snippets", async () => {
+  const file = path.join(root, "preview-many.txt");
+  const original = "item\n".repeat(25);
+  fs.writeFileSync(file, original);
+  const preview = await call("edit_file", {
+    path: "preview-many.txt", old_text: "item", new_text: "PASSWORD=example-credential",
+    dry_run: true, expected_replacements: 25,
+  });
+  expect(preview.replacements).toBe(25);
+  expect(preview.changes).toHaveLength(20);
+  expect(preview.changes_truncated).toBe(true);
+  expect(preview.preview.new_text).toBe("PASSWORD=[已打码]");
+  expect(fs.readFileSync(file, "utf8")).toBe(original);
 });

@@ -336,9 +336,123 @@ export function searchText(
   };
 }
 
+function describeMatchMismatch(content: string, oldText: string, count: number, expected: number, firstLine: number): string {
+  const lines: number[] = [];
+  let match = 0;
+  let line = firstLine;
+  let newline = content.indexOf("\n");
+  for (let i = 0; i < Math.min(count, 20); i++) {
+    match = content.indexOf(oldText, match);
+    while (newline !== -1 && newline < match) {
+      line++;
+      newline = content.indexOf("\n", newline + 1);
+    }
+    lines.push(line);
+    match += oldText.length;
+  }
+  const omitted = count > lines.length ? ` + ${count - lines.length} more` : "";
+  return `found ${count} matches, expected ${expected}; matched lines: [${lines.join(", ")}]${omitted}`;
+}
+
+
+interface TextEdit {
+  path: string;
+  old_text: string;
+  new_text: string;
+  expected_replacements?: number;
+  start_line?: number;
+  end_line?: number;
+}
+
+const MAX_REPORTED_CHANGES = 20;
+const MAX_PREVIEW_CHARS = 512;
+
+function previewEditText(edit: TextEdit) {
+  const oldText = redactText(edit.old_text);
+  const newText = redactText(edit.new_text);
+  return {
+    old_text: oldText.slice(0, MAX_PREVIEW_CHARS),
+    new_text: newText.slice(0, MAX_PREVIEW_CHARS),
+    truncated: oldText.length > MAX_PREVIEW_CHARS || newText.length > MAX_PREVIEW_CHARS,
+  };
+}
+
+function countNewlines(text: string): number {
+  let count = 0;
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) count++;
+  return count;
+}
+
+function replaceExactText(content: string, edit: TextEdit, label = "") {
+  const { old_text, new_text, start_line, end_line } = edit;
+  const firstLine = start_line ?? 1;
+  let start = 0;
+  let end = content.length;
+  if (start_line !== undefined || end_line !== undefined) {
+    const lastLine = end_line ?? Infinity;
+    if (!Number.isSafeInteger(firstLine) || firstLine < 1 ||
+        (end_line !== undefined && (!Number.isSafeInteger(end_line) || end_line < firstLine))) {
+      throw new BridgeError("INVALID_LINE_RANGE", `${label}invalid inclusive line range`);
+    }
+    let line = 1;
+    let newline = content.indexOf("\n");
+    while (line < firstLine && newline !== -1) {
+      start = newline + 1;
+      line++;
+      newline = content.indexOf("\n", start);
+    }
+    if (line !== firstLine) throw new BridgeError("INVALID_LINE_RANGE", `${label}start_line exceeds file length`);
+    if (end_line !== undefined) {
+      while (line < lastLine && newline !== -1) {
+        line++;
+        newline = content.indexOf("\n", newline + 1);
+      }
+      if (line !== lastLine) throw new BridgeError("INVALID_LINE_RANGE", `${label}end_line exceeds file length`);
+      if (newline !== -1) end = newline + 1;
+    }
+  }
+  const scope = content.slice(start, end).split(old_text);
+  const count = scope.length - 1;
+  const expected = edit.expected_replacements ?? 1;
+  if (count !== expected) {
+    const mismatch = describeMatchMismatch(content.slice(start, end), old_text, count, expected, firstLine);
+    throw new BridgeError("REPLACEMENT_COUNT_MISMATCH", label + mismatch);
+  }
+  const changes: Array<{
+    before: { start_line: number; end_line: number };
+    after: { start_line: number; end_line: number };
+  }> = [];
+  const changedCount = old_text === new_text ? 0 : count;
+  if (changedCount > 0) {
+    const oldBreaks = countNewlines(old_text);
+    const newBreaks = countNewlines(new_text);
+    const beforeSpan = oldBreaks - Number(old_text.endsWith("\n"));
+    const afterSpan = newBreaks - Number(new_text.endsWith("\n"));
+    let beforeLine = firstLine;
+    let afterLine = firstLine;
+    for (let i = 0; i < Math.min(changedCount, MAX_REPORTED_CHANGES); i++) {
+      const gapBreaks = countNewlines(scope[i]);
+      beforeLine += gapBreaks;
+      afterLine += gapBreaks;
+      changes.push({
+        before: { start_line: beforeLine, end_line: beforeLine + beforeSpan },
+        after: { start_line: afterLine, end_line: afterLine + afterSpan },
+      });
+      beforeLine += oldBreaks;
+      afterLine += newBreaks;
+    }
+  }
+  return {
+    updated: content.slice(0, start) + scope.join(new_text) + content.slice(end),
+    count,
+    changes,
+    changes_truncated: changedCount > changes.length,
+  };
+}
+
 export function editFile(
   ctx: FsContext,
-  input: { path: string; old_text: string; new_text: string; expected_replacements?: number },
+  input: TextEdit & { dry_run?: boolean },
 ) {
   if (input.new_text.includes(REDACTION_MARKER) || input.old_text.includes(REDACTION_MARKER)) {
     throw new BridgeError("REDACTION_MARKER_REJECTED", `text contains ${REDACTION_MARKER}; re-read the real value locally`);
@@ -349,15 +463,13 @@ export function editFile(
   const p = resolveSafe(ctx.root, input.path, { write: true });
   if (input.old_text === "") throw new BridgeError("EMPTY_OLD_TEXT", "old_text must not be empty");
   const original = readEditableText(p.real, p.rel);
-  const expected = input.expected_replacements ?? 1;
-  const count = original.split(input.old_text).length - 1;
-  if (count !== expected) {
-    throw new BridgeError("REPLACEMENT_COUNT_MISMATCH", `found ${count} matches, expected ${expected}`);
-  }
-  const updated = original.split(input.old_text).join(input.new_text);
+  const { updated, count, changes, changes_truncated } = replaceExactText(original, input);
   if (Buffer.byteLength(updated, "utf8") > MAX_WRITE_BYTES) {
     throw new BridgeError("CONTENT_TOO_LARGE", "resulting file exceeds 5MiB write limit");
   }
+
+  const result = { path: p.rel, replacements: count, changes, changes_truncated };
+  if (input.dry_run) return { ...result, dry_run: true, preview: previewEditText(input) };
 
   const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
@@ -365,7 +477,7 @@ export function editFile(
   fs.copyFileSync(p.real, backup_path);
 
   writeAtomic(p.real, updated);
-  return { path: p.rel, replacements: count, backup_path };
+  return { ...result, backup_path };
 }
 
 /** Batch version of editFile: supports multiple edits across different files or multiple
@@ -373,7 +485,7 @@ export function editFile(
  *  each unique file once, then applies all writes — any write-phase failure rolls back. */
 export function editFiles(
   ctx: FsContext,
-  input: { edits: Array<{ path: string; old_text: string; new_text: string; expected_replacements?: number }> },
+  input: { edits: TextEdit[]; dry_run?: boolean },
 ) {
   if (!input.edits?.length) throw new BridgeError("BATCH_EMPTY", "edits must not be empty");
   if (input.edits.length > MAX_BATCH_EDITS) throw new BridgeError("BATCH_TOO_LARGE", `max ${MAX_BATCH_EDITS} edits per call`);
@@ -385,6 +497,13 @@ export function editFiles(
     replacements: number;
   }
   const files = new Map<string, PreparedFile>();
+  const edit_results: Array<{
+    path: string;
+    replacements: number;
+    changes: ReturnType<typeof replaceExactText>["changes"];
+    changes_truncated: boolean;
+    preview?: ReturnType<typeof previewEditText>;
+  }> = [];
   let totalNewBytes = 0;
 
   for (let i = 0; i < input.edits.length; i++) {
@@ -407,17 +526,28 @@ export function editFiles(
       };
       files.set(p.real, state);
     }
-    const expected = e.expected_replacements ?? 1;
-    const count = state.current.split(e.old_text).length - 1;
-    if (count !== expected) {
-      throw new BridgeError("REPLACEMENT_COUNT_MISMATCH", `edit[${i}] (${e.path}): found ${count} matches, expected ${expected}`);
-    }
-    const updated = state.current.split(e.old_text).join(e.new_text);
+    const { updated, count, changes, changes_truncated } = replaceExactText(state.current, e, `edit[${i}] (${e.path}): `);
     if (Buffer.byteLength(updated, "utf8") > MAX_WRITE_BYTES) {
       throw new BridgeError("CONTENT_TOO_LARGE", `edit[${i}] (${e.path}): resulting file exceeds 5MiB write limit`);
     }
     state.current = updated;
     state.replacements += count;
+    edit_results.push({
+      path: state.path, replacements: count, changes, changes_truncated,
+      ...(input.dry_run ? { preview: previewEditText(e) } : {}),
+    });
+  }
+
+  if (input.dry_run) {
+    return {
+      dry_run: true,
+      applied_edits: 0,
+      files_modified: 0,
+      planned_edits: input.edits.length,
+      files_to_modify: files.size,
+      results: [...files.values()].map(({ path, replacements }) => ({ path, replacements })),
+      edit_results,
+    };
   }
 
   const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
@@ -445,7 +575,7 @@ export function editFiles(
     }
     throw e;
   }
-  return { applied_edits: input.edits.length, files_modified: results.length, results };
+  return { applied_edits: input.edits.length, files_modified: results.length, results, edit_results };
 }
 
 export function createFile(ctx: FsContext, input: { path: string; content: string }) {
@@ -464,6 +594,44 @@ export function createFile(ctx: FsContext, input: { path: string; content: strin
   // flag "wx" = O_CREAT|O_EXCL：原子 create-only，末段是软链时同样 EEXIST
   fs.writeFileSync(p.real, input.content, { mode: 0o644, flag: "wx" });
   return { path: p.rel, bytes: Buffer.byteLength(input.content, "utf8") };
+}
+
+export function deleteFile(ctx: FsContext, input: { path: string; expected_sha256?: string }) {
+  const p = resolveSafe(ctx.root, input.path, { write: true });
+  if (p.abs !== p.real) throw new BridgeError("PATH_FORBIDDEN", "cannot delete through a symlink");
+  const stat = fs.lstatSync(p.abs, { throwIfNoEntry: false });
+  if (!stat) throw new BridgeError("PATH_NOT_FOUND", `path not found: ${p.rel}`);
+  if (stat.isSymbolicLink()) throw new BridgeError("PATH_FORBIDDEN", "cannot delete symlinks");
+  if (!stat.isFile()) throw new BridgeError("NOT_A_FILE", `not a regular file: ${p.rel || "."}`);
+  if (stat.size > MAX_READ_BYTES) throw new BridgeError("FILE_TOO_LARGE", "file exceeds 5MiB limit");
+
+  const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const backup_path = makeBackupPath(backupDir, p.rel);
+  const fd = fs.openSync(p.abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const opened = fs.fstatSync(fd);
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) {
+      throw new BridgeError("CONTENT_CHANGED", "file changed before backup");
+    }
+    const bytes = Buffer.alloc(stat.size + 1);
+    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    const content = bytes.subarray(0, size);
+    if (size !== stat.size || (input.expected_sha256 !== undefined &&
+        createHash("sha256").update(content).digest("hex") !== input.expected_sha256)) {
+      throw new BridgeError("CONTENT_CHANGED", "file size or SHA-256 does not match");
+    }
+    fs.writeFileSync(backup_path, content, { flag: "wx", mode: 0o600 });
+    const current = fs.lstatSync(p.abs, { throwIfNoEntry: false });
+    if (!current || current.dev !== opened.dev || current.ino !== opened.ino ||
+        current.size !== opened.size || current.mtimeMs !== opened.mtimeMs || current.ctimeMs !== opened.ctimeMs) {
+      throw new BridgeError("CONTENT_CHANGED", "file changed during backup");
+    }
+    fs.unlinkSync(p.abs);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { path: p.rel, backup_path };
 }
 
 /** Delete backup files older than ttlMs, and trim oldest excess beyond maxFiles. */

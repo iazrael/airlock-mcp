@@ -1,15 +1,18 @@
 import { createInterface } from "node:readline";
+import { Worker } from "node:worker_threads";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { BridgeError, resolveSafe } from "../security/pathGuard.js";
 import { StreamRedactor } from "../security/credentialPrivacy.js";
-import { DEFAULT_PUSH_PREFIXES, validatePushBranch, validatePushPrefixes } from "../tools/gitTools.js";
+import { DEFAULT_PUSH_PREFIXES, MAX_GIT_BUFFER_BYTES, MAX_GIT_OUTPUT_CHARS, prepareGitPush, validatePushBranch, validatePushPrefixes, type GitPushInput } from "../tools/gitTools.js";
 
 export { DEFAULT_PUSH_PREFIXES };
 
 const MAX_CONCURRENT = 3;
+const DEFAULT_GIT_PUSH_WAIT_S = 20;
 const MAX_LOG_BYTES = 32 * 1024 * 1024;
 const MAX_TAIL_READ_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_S = 5400;
@@ -30,9 +33,22 @@ const BLOCKED_BINARIES = new Set([
 const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
 // gh carries the account's GitHub privileges; only PR flow is sanctioned
 const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks"]);
+const JOB_ENV_KEYS = new Set(["NODE_ENV", "TZ", "CI", "NO_COLOR", "FORCE_COLOR"]);
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
+
+interface StartJobInput {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  timeout_seconds?: number;
+  wait_seconds?: number;
+  tail_lines?: number;
+  root: string;
+  project?: string;
+}
 
 interface Job {
   id: string;
@@ -43,6 +59,7 @@ interface Job {
   project: string;
   cwd: string;
   tempDir: string;
+  homeDir: string | null;
   logPath: string;
   startedAt: number;
   endedAt: number | null;
@@ -54,6 +71,17 @@ interface Job {
   stopRequested: boolean;
   timedOut: boolean;
   done: Promise<void>;
+}
+
+type OutputChannel = "stdout" | "stderr";
+
+interface GitPushCapture {
+  stdout: string;
+  stderr: string;
+  bytes: Record<OutputChannel, number>;
+  truncated: boolean;
+  overflow: boolean;
+  keepOutput: boolean;
 }
 
 export interface CommandPolicy {
@@ -170,12 +198,12 @@ export function validateCommand(command: string, args: string[], pushPrefixes: s
 /**
  * Clean-room env: the real HOME is never handed out (it holds ~/.ssh keys and
  * ~/.config/gh/hosts.yml a prompt-injected job could read); it is redirected to the
- * job's private temp dir, except for the sanctioned push shape.
+ * job's private home directory, except for the sanctioned push shape.
  */
-export function jobEnv(policy: CommandPolicy, tempDir: string): Record<string, string> {
+export function jobEnv(policy: CommandPolicy, homeDir: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  if (!policy.keepHome) env.HOME = tempDir;
+  if (!policy.keepHome) env.HOME = homeDir;
   if (policy.gh) env.GH_TOKEN = process.env.GH_TOKEN!;
   if (policy.git) env.GIT_TERMINAL_PROMPT = "0";
   return env;
@@ -183,27 +211,61 @@ export function jobEnv(policy: CommandPolicy, tempDir: string): Record<string, s
 
 export class JobManager {
   private jobs = new Map<string, Job>();
+  private logRegexWorkers = 0;
 
   /** pushPrefixes: GIT_PUSH_PREFIXES from the bridge .env, validated at the config boundary. */
   constructor(
     private pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES,
     private tempRoot = "/tmp",
+    private homeRoot = path.join(os.homedir(), ".airlock-mcp", "job-homes"),
   ) {
     validatePushPrefixes(pushPrefixes);
   }
 
-  async start(input: {
-    command: string;
-    args?: string[];
-    cwd?: string;
-    timeout_seconds?: number;
-    wait_seconds?: number;
-    tail_lines?: number;
-    root: string;
-    project?: string;
-  }) {
+  async start(input: StartJobInput) {
+    const policy = validateCommand(input.command, input.args ?? [], this.pushPrefixes);
+    return this.startProcess(input, policy);
+  }
+
+  async startGitPush(root: string, input: GitPushInput & { wait_seconds?: number }, project: string) {
+    const push = prepareGitPush(root, input, this.pushPrefixes);
+    const capture: GitPushCapture | undefined = input.wait_seconds === undefined
+      ? { stdout: "", stderr: "", bytes: { stdout: 0, stderr: 0 }, truncated: false, overflow: false, keepOutput: true }
+      : undefined;
+    const result = await this.startProcess({
+      root: push.root,
+      cwd: path.relative(push.root, push.cwd),
+      project,
+      command: "git",
+      args: push.args,
+      timeout_seconds: push.timeoutS,
+      wait_seconds: input.wait_seconds ?? DEFAULT_GIT_PUSH_WAIT_S,
+    }, { git: true, keepHome: true, gh: false }, { GIT_CONFIG_NOSYSTEM: "1", ...push.extraEnv }, capture);
+    if (!capture) return result;
+    const { stdout, stderr, truncated } = capture;
+    capture.keepOutput = false;
+    capture.stdout = capture.stderr = "";
+    if (result.status === "running") return { status: result.status, job_id: result.job_id };
+    if (result.status === "timed_out") {
+      throw new BridgeError("GIT_TIMEOUT", `git command timed out after ${push.timeoutS}s`);
+    }
+    if (capture.overflow) throw new BridgeError("GIT_FAILED", "git output exceeded maxBuffer");
+    if (result.status !== "completed") {
+      const detail = (stderr || stdout).trim() || "git command failed";
+      throw new BridgeError("GIT_FAILED", detail + (truncated ? "...(truncated)" : ""));
+    }
+    return { stdout, stderr, ...(truncated ? { truncated: true } : {}) };
+  }
+
+  private async startProcess(
+    input: StartJobInput, policy: CommandPolicy, gitEnv?: Record<string, string>, capture?: GitPushCapture,
+  ) {
     const args = input.args ?? [];
-    const policy = validateCommand(input.command, args, this.pushPrefixes);
+    for (const [key, value] of Object.entries(input.env ?? {})) {
+      if (!JOB_ENV_KEYS.has(key) || typeof value !== "string" || value.length > 256 || value.includes("\0")) {
+        throw new BridgeError("ENV_NOT_ALLOWED", "job environment allows only NODE_ENV, TZ, CI, NO_COLOR and FORCE_COLOR with values up to 256 characters");
+      }
+    }
     const running = [...this.jobs.values()].filter((j) => j.status === "running").length;
     if (running >= MAX_CONCURRENT) throw new BridgeError("JOB_LIMIT", `max ${MAX_CONCURRENT} concurrent jobs; call job_list or job_stop`);
     const safeCwd = resolveSafe(input.root, input.cwd ?? ".");
@@ -215,11 +277,22 @@ export class JobManager {
     const waitS = Math.min(Math.max(input.wait_seconds ?? 0, 0), 25);
 
     const id = randomUUID();
-    const tempDir = path.join(this.tempRoot, `mcp-job-${randomUUID()}`);
+    const dirName = `mcp-job-${randomUUID()}`;
+    const tempDir = path.join(this.tempRoot, dirName);
+    const homeDir = policy.keepHome ? null : path.join(this.homeRoot, dirName);
     fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+    if (homeDir) {
+      try {
+        fs.mkdirSync(this.homeRoot, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(homeDir, { mode: 0o700 });
+      } catch (e) {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        throw e;
+      }
+    }
     const logPath = path.join(tempDir, "job.log");
 
-    const env = jobEnv(policy, tempDir);
+    const env = { ...jobEnv(policy, homeDir ?? tempDir), ...input.env, ...gitEnv };
     env.TMPDIR = tempDir;
 
     const useNice = process.platform !== "win32";
@@ -243,6 +316,7 @@ export class JobManager {
 
     if (child.pid === undefined) {
       fs.rmSync(tempDir, { recursive: true, force: true });
+      if (homeDir) fs.rmSync(homeDir, { recursive: true, force: true });
       throw new BridgeError("SPAWN_FAILED", spawnErr ? `process did not start: ${spawnErr.message}` : "process did not start");
     }
 
@@ -256,6 +330,7 @@ export class JobManager {
       project: input.project ?? "default",
       cwd: safeCwd.rel || ".",
       tempDir,
+      homeDir,
       logPath,
       startedAt: Date.now(),
       endedAt: null,
@@ -274,8 +349,14 @@ export class JobManager {
     // plaintext secrets, UTF-8 multibyte chunks cannot interleave, and cross-line redaction stays intact.
     const stdoutRedactor = new StreamRedactor();
     const stderrRedactor = new StreamRedactor();
-    const appendRedacted = (text: string) => {
-      if (!text || job.logCapReached) return;
+    const appendRedacted = (text: string, channel: OutputChannel) => {
+      if (!text) return;
+      if (capture?.keepOutput) {
+        const room = MAX_GIT_OUTPUT_CHARS - capture[channel].length;
+        capture[channel] += text.slice(0, room);
+        if (text.length > room) capture.truncated = true;
+      }
+      if (job.logCapReached) return;
       const buf = Buffer.from(text, "utf8");
       const room = MAX_LOG_BYTES - job.logBytes;
       const part = buf.length > room ? buf.subarray(0, room) : buf;
@@ -283,8 +364,21 @@ export class JobManager {
       job.logBytes += part.length;
       if (buf.length > room) job.logCapReached = true;
     };
-    child.stdout!.on("data", (buf: Buffer) => appendRedacted(stdoutRedactor.feed(buf)));
-    child.stderr!.on("data", (buf: Buffer) => appendRedacted(stderrRedactor.feed(buf)));
+    const readOutput = (channel: OutputChannel, redactor: StreamRedactor, buf: Buffer) => {
+      if (job.status !== "running" || capture?.overflow) return;
+      if (capture) {
+        capture.bytes[channel] += buf.length;
+        if (capture.bytes[channel] > MAX_GIT_BUFFER_BYTES) {
+          capture.overflow = true;
+          appendRedacted("git output exceeded maxBuffer\n", "stderr");
+          void this.killGroup(job);
+          return;
+        }
+      }
+      appendRedacted(redactor.feed(buf), channel);
+    };
+    child.stdout!.on("data", (buf: Buffer) => readOutput("stdout", stdoutRedactor, buf));
+    child.stderr!.on("data", (buf: Buffer) => readOutput("stderr", stderrRedactor, buf));
 
     const timer = setTimeout(() => {
       job.timedOut = true;
@@ -296,13 +390,15 @@ export class JobManager {
       if (job.status !== "running") return;
       clearTimeout(timer);
       if (exitFallback) clearTimeout(exitFallback);
-      appendRedacted(stdoutRedactor.end());
-      appendRedacted(stderrRedactor.end());
-      if (err) appendRedacted(`spawn error: ${err.message}\n`);
+      if (!capture?.overflow) {
+        appendRedacted(stdoutRedactor.end(), "stdout");
+        appendRedacted(stderrRedactor.end(), "stderr");
+      }
+      if (err) appendRedacted(`spawn error: ${err.message}\n`, "stderr");
       job.exitCode = code;
       job.signal = signal;
       job.endedAt = Date.now();
-      job.status = job.stopRequested ? "stopped" : job.timedOut ? "timed_out" : code === 0 ? "completed" : "failed";
+      job.status = job.stopRequested ? "stopped" : job.timedOut ? "timed_out" : code === 0 && !capture?.overflow ? "completed" : "failed";
       resolveDone();
     };
     finishRef = finish;
@@ -371,46 +467,122 @@ export class JobManager {
     };
   }
 
-  async log(input: { job_id: string; query?: string; context_lines?: number; from_line?: number; limit?: number }) {
+  async log(input: {
+    job_id: string;
+    query?: string;
+    is_regex?: boolean;
+    case_sensitive?: boolean;
+    context_lines?: number;
+    from_line?: number;
+    limit?: number;
+  }) {
     const job = this.get(input.job_id);
     const from = input.from_line ?? 1;
     const limit = input.limit ?? 120;
     const context = input.context_lines ?? 0;
+    const insensitive = input.case_sensitive === false;
+    const pattern = input.is_regex && input.query ? input.query : undefined;
+    const flags = insensitive ? "i" : "";
+    if (pattern) {
+      if (pattern.length > 256) throw new BridgeError("INVALID_REGEX", "regex pattern exceeds 256 characters");
+      try {
+        new RegExp(pattern, flags);
+      } catch {
+        throw new BridgeError("INVALID_REGEX", "invalid JavaScript regex");
+      }
+      if (this.logRegexWorkers >= MAX_CONCURRENT) throw new BridgeError("JOB_LIMIT", "too many concurrent job log regex searches");
+    }
+    const needle = insensitive ? input.query?.toLowerCase() : input.query;
     const lines: Array<{ line: number; text: string; clipped: boolean }> = [];
     const result = { job_id: job.id, lines, total_lines: 0, next_line: null as number | null, log_cap_reached: job.logCapReached };
     const stat = fs.lstatSync(job.logPath, { throwIfNoEntry: false });
     if (!stat?.size) return result;
     if (!stat.isFile()) throw new BridgeError("PATH_FORBIDDEN", "invalid job log");
-    const handle = await fs.promises.open(job.logPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    const stream = handle.createReadStream({ end: stat.size - 1 });
-    const reader = createInterface({ input: stream, crlfDelay: Infinity });
+    // Reserve a slot before the first await so concurrent requests cannot exceed the limit.
+    if (pattern) this.logRegexWorkers++;
+    let worker: Worker | undefined;
+    let reader: ReturnType<typeof createInterface> | undefined;
+    let stream: fs.ReadStream | undefined;
     const pending: typeof lines = [];
     let through = 0;
     let remaining = 256 * 1024;
+    const record = (entry: (typeof lines)[number], matches: boolean) => {
+      if (result.next_line !== null) return;
+      if (matches) through = entry.line + context;
+      if (entry.line < from) return;
+      pending.push(entry);
+      if (entry.line > through) {
+        if (pending.length > context) pending.shift();
+        return;
+      }
+      for (const item of pending) {
+        remaining -= Buffer.byteLength(JSON.stringify(item));
+        if (lines.length >= limit || remaining < 0) {
+          result.next_line = item.line;
+          break;
+        }
+        lines.push(item);
+      }
+      pending.length = 0;
+    };
     try {
+      const handle = await fs.promises.open(job.logPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      stream = handle.createReadStream({ end: stat.size - 1 });
+      reader = createInterface({ input: stream, crlfDelay: Infinity });
+      const deadline = Date.now() + 2000;
+      const batch: typeof lines = [];
+      const matchBatch = async () => {
+        // Native regex evaluation can backtrack indefinitely. Run it off the bridge thread.
+        const matcher = worker ??= new Worker(`
+          const { parentPort, workerData } = require("node:worker_threads");
+          const regex = new RegExp(workerData.pattern, workerData.flags);
+          parentPort.on("message", (batch) => parentPort.postMessage(batch.map((line) => regex.test(line))));
+        `, { eval: true, env: {}, execArgv: [], workerData: { pattern, flags } });
+        const matches = await new Promise<boolean[]>((resolve, reject) => {
+          const cleanup = () => {
+            clearTimeout(timer);
+            matcher.off("message", onMessage);
+            matcher.off("error", onError);
+          };
+          const onMessage = (value: boolean[]) => {
+            cleanup();
+            resolve(value);
+          };
+          const onError = (error: Error) => {
+            cleanup();
+            reject(error);
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new BridgeError("REGEX_TIMEOUT", "job log regex exceeded the search time limit"));
+          }, Math.max(1, deadline - Date.now()));
+          matcher.once("message", onMessage);
+          matcher.once("error", onError);
+          matcher.postMessage(batch.map((entry) => entry.text));
+        });
+        batch.forEach((entry, i) => record(entry, matches[i]));
+        batch.length = 0;
+      };
       for await (const text of reader) {
         const line = ++result.total_lines;
         if (result.next_line !== null || line < Math.max(1, from - context)) continue;
-        if (!input.query || text.includes(input.query)) through = line + context;
-        if (line < from) continue;
-        pending.push({ line, text: text.slice(0, 4096), clipped: text.length > 4096 });
-        if (line > through) {
-          if (pending.length > context) pending.shift();
-          continue;
+        const entry = { line, text: text.slice(0, 4096), clipped: text.length > 4096 };
+        if (pattern) {
+          batch.push(entry);
+          if (batch.length === 128) await matchBatch();
+        } else {
+          record(entry, !needle || (insensitive ? text.toLowerCase() : text).includes(needle));
         }
-        for (const entry of pending) {
-          remaining -= Buffer.byteLength(JSON.stringify(entry));
-          if (lines.length >= limit || remaining < 0) {
-            result.next_line = entry.line;
-            break;
-          }
-          lines.push(entry);
-        }
-        pending.length = 0;
       }
+      if (pattern && batch.length) await matchBatch();
     } finally {
-      reader.close();
-      stream.destroy();
+      reader?.close();
+      stream?.destroy();
+      try {
+        if (worker) await worker.terminate();
+      } finally {
+        if (pattern) this.logRegexWorkers--;
+      }
     }
     return result;
   }
@@ -500,7 +672,7 @@ export class JobManager {
     return { job_id: job.id, status: job.status };
   }
 
-  /** Remove finished job records and orphan /tmp/mcp-job-<uuid> directories older than ttlMs. */
+  /** Remove finished job records and orphan job directories older than ttlMs. */
   prune(ttlMs: number = DEFAULT_JOB_TTL_MS, now: number = Date.now()): { prunedJobs: number; prunedTempDirs: number } {
     let prunedJobs = 0;
     let prunedTempDirs = 0;
@@ -509,35 +681,42 @@ export class JobManager {
       if (job.status === "running" || job.endedAt === null) continue;
       if (now - job.endedAt <= ttlMs) continue;
       if (this.groupAlive(job)) continue;
-      try {
-        fs.rmSync(job.tempDir, { recursive: true, force: true });
-      } catch (e) {
-        console.error("job temp dir prune failed:", job.tempDir, e);
+      for (const dir of [job.tempDir, job.homeDir]) {
+        if (!dir) continue;
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch (e) {
+          console.error("job dir prune failed:", dir, e);
+        }
       }
       this.jobs.delete(id);
       prunedJobs++;
     }
 
-    const activeDirs = new Set([...this.jobs.values()].map((j) => j.tempDir));
-    let entries: string[];
-    try {
-      entries = fs.readdirSync(this.tempRoot);
-    } catch {
-      return { prunedJobs, prunedTempDirs };
-    }
-    for (const name of entries) {
-      if (!JOB_TEMP_DIR_NAME.test(name)) continue;
-      const full = path.join(this.tempRoot, name);
-      if (activeDirs.has(full)) continue;
+    const activeDirs = new Set([...this.jobs.values()].flatMap((j) => [j.tempDir, j.homeDir]));
+    for (const root of new Set([this.tempRoot, this.homeRoot])) {
+      let entries: string[];
       try {
-        const st = fs.lstatSync(full);
-        if (st.isSymbolicLink() || !st.isDirectory()) continue;
-        if (now - st.mtimeMs <= ttlMs) continue;
-        fs.rmSync(full, { recursive: true, force: true });
-        prunedTempDirs++;
+        entries = fs.readdirSync(root);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-          console.error("orphan job temp dir prune failed:", full, e);
+          console.error("job dir scan failed:", root, e);
+        }
+        continue;
+      }
+      for (const name of entries) {
+        if (!JOB_TEMP_DIR_NAME.test(name)) continue;
+        const full = path.join(root, name);
+        if (activeDirs.has(full)) continue;
+        try {
+          const st = fs.lstatSync(full);
+          if (!st.isDirectory() || now - st.mtimeMs <= ttlMs) continue;
+          fs.rmSync(full, { recursive: true, force: true });
+          if (root === this.tempRoot) prunedTempDirs++;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+            console.error("orphan job dir prune failed:", full, e);
+          }
         }
       }
     }

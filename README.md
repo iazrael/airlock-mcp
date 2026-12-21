@@ -8,11 +8,11 @@
 
 ## 使用效果
 
-桥只跑在你本机，`gemini.google.com` 网页端挂上 `@Airlock` 自定义连接器后，云端 Agent 就能按你逐项授权的范围直接操作本机工作区——只读 9 个、写入/删除 7 个共 16 个工具，每个工具一个独立开关，不想给的当场关掉；同一个 URL 也能粘进 ChatGPT、claude.ai 等支持远程 MCP 的客户端：
+Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定义连接器后，Agent 就能调用获准的工具操作本机工作区。同一个链接也适用于支持远程 MCP 的 ChatGPT 和 claude.ai。
 
 <p align="center">
   <img src="assets/gemini_connector_permissions.png" width="400" alt="Gemini 网页端 Airlock 连接器权限面板：只读与写入/删除各 7 个工具逐项授权" />
-  <img src="assets/gemini_tools_overview.png" width="400" alt="Gemini 对话中列出 Airlock 的 14 个工具及各自适用场景" />
+  <img src="assets/gemini_tools_overview.png" width="400" alt="Gemini 对话中展示 Airlock 工具及用途" />
 </p>
 
 
@@ -20,15 +20,16 @@
 
 - **隐蔽前缀 + OAuth 2.1**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。
 - **多工作区路由**：通过 `WORKSPACE_ROOT`（保留别名 `default`）和 `WORKSPACE_ROOTS` 隔离暴露多个本地项目；每个路径工具必选 `project`，未知项目直接报错。
-- **16 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
+- **17 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
 
 | 分组 | 工具 | 权限标注 | 用途 |
 | :--- | :--- | :--- | :--- |
 | 项目发现 | `list_projects` | 只读 (`RO`) | 列出项目，可选列出项目内工作树 |
 | 文件浏览与搜索 | `list_dir`、`read_file`、`read_files`、`search_text` | 只读 (`RO`) | 支持 cwd、批量读文件、按 .gitignore 和 glob 搜索 |
-| 可逆编辑 | `edit_file`、`edit_files`、`create_file` | 可逆写 | 精确替换、跨文件/同文件多处原子编辑（先备份）、仅新建文件 |
-| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 可逆写 | 工作区内任意目录/worktree 只读查询、受控本地写，以及白名单分支非强制推送到 `origin` |
-| 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 无 shell 子进程执行（支持 `wait_seconds` 短阻塞）、分页查日志、进程组强杀、任务列表 |
+| 文件编辑 | `edit_file`、`edit_files`、`create_file` | 可逆写 | 精确匹配、行范围、`dry_run` 和修改行号。批量预检后备份并写入 |
+| 文件删除 | `delete_file` | 破坏性 | 先备份再删除单个普通文件，可按 SHA-256 核对内容 |
+| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 可逆写 | 工作树查询、受控本地写、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
+| 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 直接启动进程，支持短等待、白名单环境变量、日志分页和正则检索 |
 
 - **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、全链路流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
 
@@ -75,6 +76,8 @@ npm start
 ```bash
 nohup node dist/index.js >> bridge.log 2>&1 </dev/null &
 ```
+
+更新现有实例时，确认当前服务进程和工作目录，先运行测试和构建，再用 `SIGTERM` 停止旧进程，并按原启动方式从同一目录启动新进程。保留 `.env`、OAuth 数据和现有隧道。重启后，在客户端重新连接并核对 `initialize` 返回的版本与 `tools/list` 工具清单。
 
 ### 4. 配置 Cloudflare Named Tunnel
 

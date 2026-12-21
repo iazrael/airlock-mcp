@@ -22,6 +22,8 @@ export interface BridgeConfig {
   backupDir?: string;
   /** 任务临时目录根路径（默认 /tmp；测试可注入隔离目录） */
   jobTempRoot?: string;
+  /** 任务 HOME 根路径，测试可注入隔离目录。 */
+  jobHomeRoot?: string;
   host?: string;
   port: number;
 }
@@ -92,7 +94,7 @@ export function createBridge(cfg: BridgeConfig) {
     writeAudit(clientId, method.slice(0, 200), tool, project);
   };
   const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
-  const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot);
+  const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot, cfg.jobHomeRoot);
   const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   const serverIcons = [
     { src: `${baseUrl}/${cfg.pathSecret}/icon.png?v=${STATIC_ASSETS.icon128.hash}`, mimeType: "image/png", sizes: ["128x128"] },

@@ -422,6 +422,21 @@ describe("4c. atomic batch edit_files (multi-file and same-file multi-hunk)", ()
     expect(fs.readFileSync(path.join(ws, "b3.txt"), "utf8")).toBe("keep\n");
   });
 
+  it("reports exact match lines against the current batch content without writing", () => {
+    const filename = "match-lines.txt";
+    const content = "first\r\nrepeat\r\nrepeat\r\nlast";
+    createFile(ctx, { path: filename, content });
+    expect(() => editFile(ctx, { path: filename, old_text: "repeat", new_text: "changed" }))
+      .toThrow(/found 2 matches, expected 1; matched lines: \[2, 3\]/);
+    expect(() => editFiles(ctx, {
+      edits: [
+        { path: filename, old_text: "first", new_text: "first\r\ninserted" },
+        { path: filename, old_text: "repeat", new_text: "changed" },
+      ],
+    })).toThrow(/found 2 matches, expected 1; matched lines: \[3, 4\]/);
+    expect(fs.readFileSync(path.join(ws, filename), "utf8")).toBe(content);
+  });
+
   it("rejects oversized batches, redaction, and empty input", () => {
     createFile(ctx, { path: "b5.txt", content: "a\n" });
     expect(() => editFiles(ctx, {
@@ -477,7 +492,8 @@ const alive = (pid: number) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () => {
-  const jobs = new JobManager();
+  const homeRoot = path.join(tmp, "job-homes");
+  const jobs = new JobManager(undefined, undefined, homeRoot);
   afterAll(() => jobs.stopAll());
 
   it("hides bridge secrets, redirects HOME/TMPDIR, and does not inject DATABASE_URL/DB_PATH/DATA_DIR", async () => {
@@ -497,7 +513,8 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     const env = JSON.parse(s.log_tail);
     expect(env.s).toBeNull();
     expect(env.t).toMatch(/^\/tmp\/mcp-job-/);
-    expect(env.h).toBe(env.t);
+    expect(env.h).toBe(path.join(homeRoot, path.basename(env.t)));
+    expect(fs.statSync(env.h).mode & 0o777).toBe(0o700);
     expect(env.db).toBeNull();
     expect(env.dp).toBeNull();
     expect(env.dd).toBeNull();
@@ -677,20 +694,20 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     restore();
   });
 
-  it("job env: HOME redirected to temp dir, GH_TOKEN only for gh, clean of bridge secrets", () => {
+  it("job env: HOME redirected to the job home, GH_TOKEN only for gh, clean of bridge secrets", () => {
     process.env.GH_TOKEN = "github_pat_testtoken1234567890";
     process.env.BRIDGE_INTERNAL_SECRET = "topsecret";
-    const gh = jobEnv({ keepHome: false, gh: true, git: false }, "/tmp/mcp-job-x");
-    expect(gh.HOME).toBe("/tmp/mcp-job-x");
+    const gh = jobEnv({ keepHome: false, gh: true, git: false }, "/job-homes/mcp-job-x");
+    expect(gh.HOME).toBe("/job-homes/mcp-job-x");
     expect(gh.GH_TOKEN).toBe("github_pat_testtoken1234567890");
     expect(gh.BRIDGE_INTERNAL_SECRET).toBeUndefined();
-    const push = jobEnv({ keepHome: true, gh: false, git: true }, "/tmp/mcp-job-x");
+    const push = jobEnv({ keepHome: true, gh: false, git: true }, "/job-homes/mcp-job-x");
     expect(push.HOME).toBe(process.env.HOME);
     expect(push.GH_TOKEN).toBeUndefined();
-    const plain = jobEnv({ keepHome: false, gh: false, git: false }, "/tmp/mcp-job-x");
-    expect(plain.HOME).toBe("/tmp/mcp-job-x");
+    const plain = jobEnv({ keepHome: false, gh: false, git: false }, "/job-homes/mcp-job-x");
+    expect(plain.HOME).toBe("/job-homes/mcp-job-x");
     expect(plain.GH_TOKEN).toBeUndefined();
-    const gitJob = jobEnv({ keepHome: false, gh: false, git: true }, "/tmp/mcp-job-x");
+    const gitJob = jobEnv({ keepHome: false, gh: false, git: true }, "/job-homes/mcp-job-x");
     expect(gitJob.GIT_TERMINAL_PROMPT).toBe("0");
     expect(gitJob.GH_TOKEN).toBeUndefined();
     delete process.env.BRIDGE_INTERNAL_SECRET;
@@ -720,7 +737,8 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
 
   it("prunes expired finished jobs, orphan temp dirs, and expired/excess backups without touching active/unrelated/symlinked entries", async () => {
     const tempRoot = fs.mkdtempSync(path.join(tmp, "job-prune-"));
-    const jm = new JobManager(undefined, tempRoot);
+    const homeRoot = path.join(tmp, "job-prune-homes");
+    const jm = new JobManager(undefined, tempRoot, homeRoot);
     try {
       const finished = await jm.start({ root: ws, command: "node", args: ["-e", "console.log('ok')"], wait_seconds: 5 });
       const running = await jm.start({ root: ws, command: "node", args: ["-e", "setInterval(()=>{},1000)"] });
@@ -737,6 +755,9 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
       fs.symlinkSync(symlinkTarget, symlinkOrphan);
       const oldDate = new Date(Date.now() - 10_000);
       fs.utimesSync(oldOrphan, oldDate, oldDate);
+      const oldHome = path.join(homeRoot, path.basename(oldOrphan));
+      fs.mkdirSync(oldHome);
+      fs.utimesSync(oldHome, oldDate, oldDate);
 
       // prune with ttl=5000ms at "now + 6000ms" so finished job and oldOrphan expire,
       // while running job & freshOrphan (mtime inside ttl window) stay intact
@@ -747,6 +768,9 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
       expect(res.prunedJobs).toBe(1);
       expect(res.prunedTempDirs).toBe(1);
       expect(fs.existsSync(finished.temp_dir)).toBe(false);
+      expect(fs.existsSync(path.join(homeRoot, path.basename(finished.temp_dir)))).toBe(false);
+      expect(fs.existsSync(oldHome)).toBe(false);
+      expect(fs.existsSync(path.join(homeRoot, path.basename(running.temp_dir)))).toBe(true);
       expect(fs.existsSync(oldOrphan)).toBe(false);
       expect(fs.existsSync(running.temp_dir)).toBe(true);
       expect(fs.existsSync(freshOrphan)).toBe(true);
@@ -919,7 +943,7 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
 
 describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
   it("401 without token; full OAuth + initialize + tools/list + annotations + read_file", async () => {
-    const bridge = createBridge({ workspaceRoot: ws, publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-jobs"), port: 0 });
+    const bridge = createBridge({ workspaceRoot: ws, publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-jobs"), jobHomeRoot: path.join(tmp, "e2e-homes"), port: 0 });
     await bridge.listen();
     const addr = bridge.server.address() as { port: number };
     const o = `http://127.0.0.1:${addr.port}`;
@@ -986,7 +1010,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       expect(initBody.result.serverInfo).toMatchObject({
         name: "airlock",
         title: "Airlock",
-        version: "1.0.1",
+        version: JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version,
         icons: [
           { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["128x128"] },
           { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon-64\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["64x64"] },
@@ -995,15 +1019,33 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
 
       const listBody = await parse(await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid));
-      const tools = listBody.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }; inputSchema: { properties?: Record<string, { description?: string }> } }>;
+      const tools = listBody.result.tools as Array<{ name: string; description: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }; inputSchema: { properties?: Record<string, { description?: string }> } }>;
       const byName = new Map(tools.map((t) => [t.name, t]));
       const expectedTools = [
         "list_projects", "list_dir", "read_file", "read_files", "job_log", "search_text",
-        "edit_file", "edit_files", "create_file",
+        "edit_file", "edit_files", "create_file", "delete_file",
         "git_read", "git_write", "git_push",
         "job_start", "job_status", "job_list", "job_stop",
       ];
       expect(tools.map((t) => t.name).sort()).toEqual([...expectedTools].sort());
+      // Ensure clients see the workflow hints in tools/list without inspecting parameter schemas.
+      for (const [name, hint] of [
+        ["list_projects", "include_worktrees"],
+        ["list_projects", "cwd"],
+        ["read_file", "read_files"],
+        ["search_text", ".gitignore"],
+        ["search_text", "glob"],
+        ["edit_file", "dry_run"],
+        ["edit_files", "edit_results"],
+        ["delete_file", "expected_sha256"],
+        ["git_push", "job_status"],
+        ["job_start", "--repo"],
+        ["job_status", "job_log"],
+        ["job_log", "is_regex"],
+        ["job_log", "from_line"],
+      ]) {
+        expect(byName.get(name)?.description, name).toContain(hint);
+      }
       // verify annotations match read-only vs reversible vs destructive gates
       for (const ro of ["list_projects", "list_dir", "read_file", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
         expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
@@ -1011,6 +1053,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       for (const rw of ["edit_file", "edit_files", "create_file", "git_push"]) {
         expect(byName.get(rw)?.annotations, rw).toMatchObject({ readOnlyHint: false, destructiveHint: false });
       }
+      expect(byName.get("delete_file")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
       for (const d of ["git_write", "job_start", "job_stop"]) {
         expect(byName.get(d)?.annotations, d).toBeUndefined();
       }
@@ -1048,7 +1091,7 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
   it("routes tools by project param; unknown project and escapes are rejected", async () => {
     const bridge = createBridge({
       workspaceRoot: ws, workspaceRoots: { proj2: ws2 },
-      publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e-mp"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-mp-jobs"), port: 0,
+      publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e-mp"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-mp-jobs"), jobHomeRoot: path.join(tmp, "e2e-mp-homes"), port: 0,
     });
     await bridge.listen();
     const addr = bridge.server.address() as { port: number };

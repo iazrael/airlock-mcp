@@ -35,10 +35,10 @@ function redactTokens(line: string): string {
 
 /** Line-buffered, UTF-8 chunk-safe streaming redactor with cross-line state (PEM, YAML block scalar, split values). */
 export class StreamRedactor {
-  private source = false;
+  private fileMode: "strict" | "source" | "package";
 
-  constructor(private mode: "strict" | "source" | "patch" = "strict") {
-    this.source = mode === "source";
+  constructor(private mode: "strict" | "source" | "package" | "patch" = "strict") {
+    this.fileMode = mode === "patch" ? "strict" : mode;
   }
 
   private decoder = new TextDecoder("utf-8");
@@ -68,8 +68,8 @@ export class StreamRedactor {
 
   private line(raw: string): string {
     if (this.mode === "patch") {
-      if (raw.startsWith("diff --git ")) this.source = false;
-      if (raw.startsWith("+++ b/")) this.source = isSource(raw.slice(6).trimEnd());
+      if (raw.startsWith("diff --git ")) this.fileMode = "strict";
+      if (raw.startsWith("+++ b/")) this.fileMode = modeForFile(raw.slice(6).trimEnd());
       if (/^[+ -]/.test(raw)) return raw[0] + this.redactLine(raw.slice(1));
     }
     return this.redactLine(raw);
@@ -101,18 +101,34 @@ export class StreamRedactor {
     }
 
     const m = KEY_LINE.exec(line);
-    if (this.source) {
-      // Keep declarations with quoted values protected even when a language keyword precedes the name.
-      const assignment = /^(\s*(?:(?:export|const|let|var|private|public|readonly|static)\s+)*[\w$.]+\s*(?::\s*\w+\s*)?=\s*)["'`]/.exec(line);
-      if (assignment && /key|token|secret|pass|credential/i.test(assignment[1])) {
-        return assignment[1] + REDACTION_MARKER + cr;
-      }
+    if (this.fileMode === "source") {
       if (m && !/["'`]/.test(line) && (
         /\)\s*=>/.test(line) && m[2].startsWith(">") ||
         /^\s*[\w$]+\([\w$]+:\s*[\w$]+\s*[,)]/.test(line) && !/(?:password|secret|token|key)\s*=/i.test(line) ||
         /^\s*[\w$]+\s*=\s*[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)+[;,]?\s*$/.test(line) ||
         /^\s*\w*Permissions?\s*:\s*\d+,?\s*$/.test(line)
       )) return redactTokens(line) + cr;
+      // Keep these code forms visible and still scan them for token values.
+      if (m && (
+        /^\s*bypassPermissions\s*:\s*(?:true|false)\s*,?\s*$/.test(line) ||
+        /^\s*tokenize\s*=\s*(["'\x60])(?:unicode61|ascii|porter|trigram)(?: [\w -]+)?\1\s*[,;]?\s*$/.test(line) ||
+        /^\s*(?:fields\[key\]\s*=|(?:compatibilityKey|dedupeKey)\s*:)\s*[\w$.]+(?:\([\w$.,\s]*\))?\s*[,;]?\s*$/.test(line) ||
+        /^\s*Object\.entries\([\w$.]+\)\.filter\(\(\[key\]\)\s*=>\s*key\s*[!=]==?\s*(['"])[\w.-]+\1\)\s*;?\s*$/.test(line)
+      )) return redactTokens(line) + cr;
+      // Keep declarations with quoted values protected even when a language keyword precedes the name.
+      const assignment = /^(\s*(?:(?:export|const|let|var|private|public|readonly|static)\s+)*[\w$.]+\s*(?::\s*\w+\s*)?=\s*)["'`]/.exec(line);
+      if (assignment && /key|token|secret|pass|credential/i.test(assignment[1])) {
+        return assignment[1] + REDACTION_MARKER + cr;
+      }
+    }
+    if (this.fileMode === "package" && m) {
+      if (m[1].trimStart().startsWith('"keywords"') && (m[2] === "[" || /^\[\s*(?:"[^"\\]*"\s*(?:,\s*"[^"\\]*"\s*)*)?\],?\s*$/.test(m[2]))) {
+        return redactTokens(line) + cr;
+      }
+      // Skip the key-based fallback only for a literal dependency version.
+      if (m[1].trimStart().startsWith('"jsonwebtoken"') && /^"[~^]?\d+\.\d+\.\d+(?:-[\w.-]+)?"\s*,?\s*$/.test(m[2])) {
+        return m[1] + redactTokens(m[2]) + cr;
+      }
     }
     if (m) {
       const value = m[2].trim();
@@ -131,11 +147,12 @@ export class StreamRedactor {
   }
 }
 
-function isSource(file: string): boolean {
-  return /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|swift|cpp|cs|rb)$/i.test(file);
+function modeForFile(file: string): "strict" | "source" | "package" {
+  if (/(?:^|\/)package\.json$/.test(file)) return "package";
+  return /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|swift|cpp|cs|rb)$/i.test(file) ? "source" : "strict";
 }
 
 export function redactText(text: string, options?: { file?: string; patch?: boolean }): string {
-  const r = new StreamRedactor(options?.patch ? "patch" : isSource(options?.file ?? "") ? "source" : "strict");
+  const r = new StreamRedactor(options?.patch ? "patch" : modeForFile(options?.file ?? ""));
   return r.feed(text) + r.end();
 }

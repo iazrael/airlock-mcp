@@ -7,8 +7,8 @@ import { redactText } from "../security/credentialPrivacy.js";
 
 const run = promisify(execFile);
 
-const MAX_GIT_OUTPUT_CHARS = 200 * 1024;
-const MAX_GIT_BUFFER_BYTES = 4 * 1024 * 1024;
+export const MAX_GIT_OUTPUT_CHARS = 200 * 1024;
+export const MAX_GIT_BUFFER_BYTES = 4 * 1024 * 1024;
 const BLOCKED_WORDS = new Set(["push", "remote", "fetch", "pull", "config", "-c", "--no-index", "--contents"]);
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 // pushable branch prefixes: git_write worktree_add creates wt/<name>, plus the conventional
@@ -37,7 +37,7 @@ export function validatePushBranch(branch: string, pushPrefixes: string[] = DEFA
   }
 }
 
-export type GitReadAction = "status" | "diff" | "log" | "show" | "worktree_list";
+export type GitReadAction = "status" | "diff" | "log" | "show" | "worktree_list" | "remote_head";
 export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commit";
 
 export interface GitPushInput {
@@ -49,6 +49,7 @@ export interface GitPushInput {
 
 export interface GitReadInput {
   action: GitReadAction;
+  branch?: string;
   cwd?: string;
   paths?: string[];
   ref?: string;
@@ -279,10 +280,10 @@ function resolveTargetPaths(
   });
 }
 
-const READ_ACTIONS = new Set<string>(["status", "diff", "log", "show", "worktree_list"]);
+const READ_ACTIONS = new Set<string>(["status", "diff", "log", "show", "worktree_list", "remote_head"]);
 const WRITE_ACTIONS = new Set<string>(["worktree_add", "worktree_remove", "add", "commit"]);
 
-export async function gitRead(root: string, input: GitReadInput) {
+export async function gitRead(root: string, input: GitReadInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
   guardWord(action, "action");
   if (!READ_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `read action "${action}" is not supported`);
@@ -291,6 +292,49 @@ export async function gitRead(root: string, input: GitReadInput) {
   const cwd = resolveExistingDir(root, input.cwd, false);
 
   switch (input.action) {
+    case "remote_head": {
+      if (!input.branch) throw new BridgeError("GIT_BLOCKED", "remote_head requires a branch name");
+      if (input.branch !== "main" && input.branch !== "master") validatePushBranch(input.branch, pushPrefixes);
+      const fullRef = `refs/heads/${input.branch}`;
+      const realRoot = fs.realpathSync.native(root);
+      const ceiling = path.dirname(realRoot);
+      const extraEnv: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file:https:ssh" };
+      if (ceiling !== realRoot) extraEnv.GIT_CEILING_DIRECTORIES = ceiling;
+      // Read the actual push destinations without returning or logging URLs, which may contain credentials.
+      const urlOptions = { cwd, env: cleanGitEnv(extraEnv), timeout: 3000, maxBuffer: 16384 };
+      let urls: string[];
+      try {
+        const { stdout } = await run("git", ["remote", "get-url", "--push", "--all", "origin"], urlOptions);
+        urls = [...new Set(stdout.split("\n").filter(Boolean))];
+      } catch {
+        throw new BridgeError("GIT_FAILED", "could not resolve origin push URLs");
+      }
+      if (urls.length === 0 || urls.length > 5) throw new BridgeError("GIT_FAILED", "expected 1..5 distinct origin push URLs");
+      const [local, ...remotes] = await Promise.all([
+        git(cwd, ["for-each-ref", "--format=%(objectname)%09%(refname)", fullRef], extraEnv, 3000),
+        ...urls.map(async (url, index) => {
+          try {
+            // Passing an expanded URL to ls-remote must not apply a second repository rewrite.
+            const resolved = await run("git", ["ls-remote", "--get-url", "--", url], urlOptions);
+            if (resolved.stdout !== url + "\n") throw new BridgeError("GIT_URL_REWRITE", "chained Git URL rewrite");
+            return await git(cwd, ["ls-remote", "--upload-pack=git-upload-pack", "--refs", "--heads", "--", url, fullRef], extraEnv, 15000);
+          } catch (e) {
+            throw new BridgeError(e instanceof BridgeError ? e.code : "GIT_FAILED", `could not query origin push target ${index + 1}`);
+          }
+        }),
+      ]);
+      const exactSha = (stdout: string) => {
+        for (const line of stdout.split("\n")) {
+          const [sha, ref] = line.split("\t");
+          if (ref?.trimEnd() === fullRef && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)) return sha;
+        }
+        return null;
+      };
+      const local_sha = exactSha(local.stdout);
+      const remote_shas = remotes.map(({ stdout }) => exactSha(stdout));
+      const remote_sha = remote_shas.every((sha) => sha === remote_shas[0]) ? remote_shas[0] : null;
+      return { branch: input.branch, local_sha, remote_sha, remote_shas, matches: local_sha !== null && local_sha === remote_sha };
+    }
     case "worktree_list":
       return git(cwd, ["worktree", "list"]);
     case "status":
@@ -367,7 +411,7 @@ export async function gitWrite(root: string, input: GitWriteInput) {
   }
 }
 
-export async function gitPush(
+export function prepareGitPush(
   root: string,
   input: GitPushInput,
   pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES,
@@ -380,7 +424,12 @@ export async function gitPush(
   const timeoutS = Math.min(Math.max(input.timeout_seconds ?? DEFAULT_PUSH_TIMEOUT_S, 1), MAX_PUSH_TIMEOUT_S);
   const refspec = `refs/heads/${input.branch}:refs/heads/${input.branch}`;
   const args = ["push", ...(input.set_upstream ? ["-u"] : []), "origin", refspec];
-  return git(dir, args, extraEnv, timeoutS * 1000);
+  return { cwd: dir, root: realRoot, args, extraEnv, timeoutS };
+}
+
+export async function gitPush(root: string, input: GitPushInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
+  const push = prepareGitPush(root, input, pushPrefixes);
+  return git(push.cwd, push.args, push.extraEnv, push.timeoutS * 1000);
 }
 
 export async function listWorktrees(root: string) {
