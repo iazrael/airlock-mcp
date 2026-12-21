@@ -1,3 +1,4 @@
+import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -368,6 +369,50 @@ export class JobManager {
       log_tail_truncated: truncated,
       log_cap_reached: job.logCapReached,
     };
+  }
+
+  async log(input: { job_id: string; query?: string; context_lines?: number; from_line?: number; limit?: number }) {
+    const job = this.get(input.job_id);
+    const from = input.from_line ?? 1;
+    const limit = input.limit ?? 120;
+    const context = input.context_lines ?? 0;
+    const lines: Array<{ line: number; text: string; clipped: boolean }> = [];
+    const result = { job_id: job.id, lines, total_lines: 0, next_line: null as number | null, log_cap_reached: job.logCapReached };
+    const stat = fs.lstatSync(job.logPath, { throwIfNoEntry: false });
+    if (!stat?.size) return result;
+    if (!stat.isFile()) throw new BridgeError("PATH_FORBIDDEN", "invalid job log");
+    const handle = await fs.promises.open(job.logPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const stream = handle.createReadStream({ end: stat.size - 1 });
+    const reader = createInterface({ input: stream, crlfDelay: Infinity });
+    const pending: typeof lines = [];
+    let through = 0;
+    let remaining = 256 * 1024;
+    try {
+      for await (const text of reader) {
+        const line = ++result.total_lines;
+        if (result.next_line !== null || line < Math.max(1, from - context)) continue;
+        if (!input.query || text.includes(input.query)) through = line + context;
+        if (line < from) continue;
+        pending.push({ line, text: text.slice(0, 4096), clipped: text.length > 4096 });
+        if (line > through) {
+          if (pending.length > context) pending.shift();
+          continue;
+        }
+        for (const entry of pending) {
+          remaining -= Buffer.byteLength(JSON.stringify(entry));
+          if (lines.length >= limit || remaining < 0) {
+            result.next_line = entry.line;
+            break;
+          }
+          lines.push(entry);
+        }
+        pending.length = 0;
+      }
+    } finally {
+      reader.close();
+      stream.destroy();
+    }
+    return result;
   }
 
   private tailLog(job: Job, lines: number): { text: string; truncated: boolean } {

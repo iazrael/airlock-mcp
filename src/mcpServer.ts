@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { createFile, editFile, editFiles, listDir, readFile, searchText, type FsContext } from "./tools/fsTools.js";
-import { DEFAULT_PUSH_PREFIXES, gitPush, gitRead, gitWrite, validatePushPrefixes } from "./tools/gitTools.js";
+import { createFile, editFile, editFiles, listDir, readFile, readFiles, searchText, type FsContext } from "./tools/fsTools.js";
+import { DEFAULT_PUSH_PREFIXES, gitPush, gitRead, gitWrite, listWorktrees, validatePushPrefixes } from "./tools/gitTools.js";
 import { JobManager } from "./jobs/jobManager.js";
-import { BridgeError } from "./security/pathGuard.js";
+import { BridgeError, resolveSafe } from "./security/pathGuard.js";
 
 export interface McpDeps {
   root: string; // WORKSPACE_ROOT；在 roots 里以保留别名 "default" 暴露
@@ -45,9 +45,22 @@ export function createMcpServer(deps: McpDeps): McpServer {
     if (typeof r !== "string") throw new BridgeError("PROJECT_NOT_FOUND", `unknown project "${project}"; call list_projects`);
     return r;
   };
-  const fsCtxFor = (project: string): FsContext => ({ root: rootFor(project), backupDir: deps.backupDir });
+  const fsCtxFor = ({ project, cwd }: { project: string; cwd?: string }): FsContext => {
+    const root = rootFor(project);
+    if (!cwd || cwd === ".") return { root, backupDir: deps.backupDir };
+    const dir = resolveSafe(root, cwd, { write: true });
+    if (!fs.statSync(dir.real, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new BridgeError("NOT_A_DIR", "cwd must be an existing directory");
+    }
+    return { root: dir.real, projectRoot: fs.realpathSync.native(root), backupDir: deps.backupDir };
+  };
   const projectParam = {
     project: z.string().describe('Workspace name from list_projects (required; use "default" for the primary workspace).'),
+  };
+
+  const fileParams = {
+    ...projectParam,
+    cwd: z.string().min(1).optional().describe('Existing project directory or worktree (default "."). File paths and returned paths are relative to cwd.'),
   };
 
   const pushPrefixes = deps.pushPrefixes ?? DEFAULT_PUSH_PREFIXES;
@@ -66,29 +79,39 @@ export function createMcpServer(deps: McpDeps): McpServer {
     description:
       'List all workspace names exposed by this bridge (including "default"). ' +
       "Call this first to discover valid `project` values; all file/git/job paths are relative to the selected workspace root.",
-    inputSchema: {},
-  }, () => wrap(() => ({
-    projects: [
-      { name: "default", is_default: true },
-      ...Object.keys(deps.roots)
-        .filter((name) => name !== "default")
-        .sort()
-        .map((name) => ({ name, is_default: false })),
-    ],
-  })));
+    inputSchema: {
+      include_worktrees: z.boolean().optional().describe("Also list accessible worktrees, with project-relative path, branch and HEAD."),
+    },
+  }, (a) => wrap(async () => {
+    const projects = [];
+    for (const name of ["default", ...Object.keys(deps.roots).filter((n) => n !== "default").sort()]) {
+      const project = { name, is_default: name === "default" };
+      if (!a.include_worktrees) {
+        projects.push(project);
+        continue;
+      }
+      try {
+        projects.push({ ...project, worktrees: await listWorktrees(rootFor(name)) });
+      } catch (e) {
+        console.error("worktree discovery failed", name, (e as NodeJS.ErrnoException).code);
+        projects.push({ ...project, worktrees: [], worktree_error: "GIT_FAILED" });
+      }
+    }
+    return { projects };
+  }));
 
   server.registerTool("list_dir", {
     annotations: RO,
     description:
-      "List files and subdirectories under a workspace-relative directory. " +
+      "List files and subdirectories under a cwd-relative directory. " +
       "Skips node_modules, .git, dist, .next, .turbo, coverage; does not follow symlinks; capped at 500 entries.",
     inputSchema: {
-      ...projectParam,
-      path: z.string().optional().describe('Workspace-relative directory path (default "." for workspace root; do not pass "/").'),
+      ...fileParams,
+      path: z.string().optional().describe('Cwd-relative directory path (default "." for cwd; do not pass "/").'),
       max_depth: z.number().int().min(1).max(5).optional().describe("Maximum recursion depth, 1..5 (default 2)."),
       max_entries: z.number().int().min(1).max(500).optional().describe("Maximum entries to return, 1..500 (default 500)."),
     },
-  }, (a) => wrap(() => listDir(fsCtxFor(a.project), a)));
+  }, (a) => wrap(() => listDir(fsCtxFor(a), a)));
 
   server.registerTool("read_file", {
     annotations: RO,
@@ -97,29 +120,43 @@ export function createMcpServer(deps: McpDeps): McpServer {
       'Returns content prefixed with 1-based line numbers as "<line>|<text>" (strip the "<line>|" prefix when copying into edit_file/edit_files). ' +
       "Secrets are redacted to [已打码]; .env/.ssh/*.pem/*.key and binary files are refused. Max file size 5MiB.",
     inputSchema: {
-      ...projectParam,
-      path: z.string().describe("Workspace-relative file path (e.g. 'src/index.ts' or '_worktrees/feat/src/index.ts')."),
+      ...fileParams,
+      path: z.string().describe("Cwd-relative file path (e.g. 'src/index.ts' or '_worktrees/feat/src/index.ts')."),
       start_line: z.number().int().min(1).optional().describe("1-based inclusive start line (default 1)."),
       end_line: z.number().int().min(1).optional().describe("1-based inclusive end line (default start_line + 499; capped at 500 lines per call)."),
     },
-  }, (a) => wrap(() => readFile(fsCtxFor(a.project), a)));
+  }, (a) => wrap(() => readFile(fsCtxFor(a), a)));
+
+  server.registerTool("read_files", {
+    annotations: RO,
+    description: "Read multiple files in order with read_file line numbers and redaction. Per-file errors, 256KiB content budget.",
+    inputSchema: {
+      ...fileParams,
+      files: z.array(z.object({
+        path: z.string().min(1).max(1024),
+        start_line: z.number().int().positive().optional(),
+        end_line: z.number().int().positive().optional(),
+      })).min(1).max(20).describe("Files relative to cwd, with optional inclusive line ranges (up to 500 lines each)."),
+    },
+  }, (a) => wrap(() => readFiles(fsCtxFor(a), a)));
 
   server.registerTool("search_text", {
     annotations: RO,
     description:
-      "Search UTF-8 files under a workspace-relative directory or file for a literal string or regex. " +
+      "Search UTF-8 files under a cwd-relative directory or file for a literal string or regex. " +
       "Skips node_modules, .git, dist, .next, .turbo, coverage, symlinks, binary files, and secret files (.env/.ssh/*.pem/*.key); " +
       "matches against redacted content so secrets are never leaked. Prefer this over job_start + rg/grep.",
     inputSchema: {
-      ...projectParam,
+      ...fileParams,
       query: z.string().min(1).describe("Literal search string, or JavaScript regex pattern when is_regex is true."),
-      path: z.string().optional().describe('Workspace-relative subdirectory or file to search (default ".").'),
+      path: z.string().optional().describe('Cwd-relative subdirectory or file to search (default ".").'),
       is_regex: z.boolean().optional().describe("Treat query as a regular expression (default false)."),
       case_sensitive: z.boolean().optional().describe("Case-sensitive match (default true)."),
+      glob: z.array(z.string().min(1).max(256)).max(32).optional().describe("Respects nested .gitignore by default. Git-style patterns relative to cwd, e.g. ['*.ts', '!*.test.ts']. Exclusions win."),
       file_ext: z.array(z.string()).optional().describe('Optional file extension filter, e.g. [".ts", ".md"] or ["ts", "md"].'),
       max_matches: z.number().int().min(1).max(200).optional().describe("Maximum matching lines to return, 1..200 (default 50)."),
     },
-  }, (a) => wrap(() => searchText(fsCtxFor(a.project), a)));
+  }, (a) => wrap(() => searchText(fsCtxFor(a), a)));
 
   server.registerTool("edit_file", {
     annotations: REVERSIBLE_WRITE,
@@ -128,13 +165,13 @@ export function createMcpServer(deps: McpDeps): McpServer {
       'Do NOT include "<line>|" prefixes from read_file in old_text/new_text. Rejects text containing [已打码]. Max 5MiB. ' +
       "For multiple edits in one file or across several files atomically, use edit_files instead.",
     inputSchema: {
-      ...projectParam,
-      path: z.string().describe("Workspace-relative path to an existing file."),
+      ...fileParams,
+      path: z.string().describe("Cwd-relative path to an existing file."),
       old_text: z.string().describe("Exact text to match (must not be empty; must not include read_file line-number prefixes)."),
       new_text: z.string().describe("Replacement text (must not contain [已打码])."),
       expected_replacements: z.number().int().min(1).optional().describe("Expected number of exact matches in the file (default 1; fails if actual count differs)."),
     },
-  }, (a) => wrap(() => editFile(fsCtxFor(a.project), a)));
+  }, (a) => wrap(() => editFile(fsCtxFor(a), a)));
 
   server.registerTool("edit_files", {
     annotations: REVERSIBLE_WRITE,
@@ -143,15 +180,15 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "All edits are validated in memory first, each touched file is backed up once, then all are written — any failure rolls back. " +
       'Do NOT include "<line>|" prefixes from read_file in old_text/new_text. Rejects text containing [已打码]. Max 5MiB total.',
     inputSchema: {
-      ...projectParam,
+      ...fileParams,
       edits: z.array(z.object({
-        path: z.string().describe("Workspace-relative path to an existing file."),
+        path: z.string().describe("Cwd-relative path to an existing file."),
         old_text: z.string().describe("Exact text to match (applied sequentially if the same file appears multiple times)."),
         new_text: z.string().describe("Replacement text (must not contain [已打码])."),
         expected_replacements: z.number().int().min(1).optional().describe("Expected match count for this edit (default 1)."),
       })).min(1).max(20).describe("Ordered list of 1..20 edits to validate and apply atomically."),
     },
-  }, (a) => wrap(() => editFiles(fsCtxFor(a.project), a)));
+  }, (a) => wrap(() => editFiles(fsCtxFor(a), a)));
 
   server.registerTool("create_file", {
     annotations: REVERSIBLE_WRITE,
@@ -159,11 +196,11 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "Create a brand-new workspace file (create-only: fails with FILE_EXISTS if the path already exists; use edit_file/edit_files to modify existing files). " +
       "Missing parent directories are created automatically. Rejects content containing [已打码]. Max 5MiB.",
     inputSchema: {
-      ...projectParam,
-      path: z.string().describe("Workspace-relative path for the new file (must not already exist)."),
+      ...fileParams,
+      path: z.string().describe("Cwd-relative path for the new file (must not already exist)."),
       content: z.string().describe("Full UTF-8 file content (must not contain [已打码]; max 5MiB)."),
     },
-  }, (a) => wrap(() => createFile(fsCtxFor(a.project), a)));
+  }, (a) => wrap(() => createFile(fsCtxFor(a), a)));
 
   server.registerTool("git_read", {
     annotations: RO,
@@ -251,6 +288,18 @@ export function createMcpServer(deps: McpDeps): McpServer {
       tail_lines: z.number().int().min(1).max(500).optional().describe("Number of trailing log lines to return, 1..500 (default 120)."),
     },
   }, (a) => wrap(() => deps.jobs.status(a)));
+
+  server.registerTool("job_log", {
+    annotations: RO,
+    description: "Page through the retained redacted log. Continue at next_line with the same query. Long lines are clipped to 4096 characters.",
+    inputSchema: {
+      job_id: z.string().describe("Job UUID from job_start."),
+      query: z.string().min(1).max(256).optional().describe("Case-sensitive literal substring."),
+      context_lines: z.number().int().min(0).max(20).optional().describe("Lines before and after each match."),
+      from_line: z.number().int().positive().optional().describe("First log line to return (default 1)."),
+      limit: z.number().int().min(1).max(500).optional().describe("Maximum returned lines including context (default 120)."),
+    },
+  }, (a) => wrap(() => deps.jobs.log(a)));
 
   server.registerTool("job_list", {
     annotations: RO,

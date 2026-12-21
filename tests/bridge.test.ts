@@ -998,14 +998,14 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       const tools = listBody.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }; inputSchema: { properties?: Record<string, { description?: string }> } }>;
       const byName = new Map(tools.map((t) => [t.name, t]));
       const expectedTools = [
-        "list_projects", "list_dir", "read_file", "search_text",
+        "list_projects", "list_dir", "read_file", "read_files", "job_log", "search_text",
         "edit_file", "edit_files", "create_file",
         "git_read", "git_write", "git_push",
         "job_start", "job_status", "job_list", "job_stop",
       ];
       expect(tools.map((t) => t.name).sort()).toEqual([...expectedTools].sort());
       // verify annotations match read-only vs reversible vs destructive gates
-      for (const ro of ["list_projects", "list_dir", "read_file", "search_text", "git_read", "job_status", "job_list"]) {
+      for (const ro of ["list_projects", "list_dir", "read_file", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
         expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
       }
       for (const rw of ["edit_file", "edit_files", "create_file", "git_push"]) {

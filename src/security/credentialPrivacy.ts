@@ -35,6 +35,12 @@ function redactTokens(line: string): string {
 
 /** Line-buffered, UTF-8 chunk-safe streaming redactor with cross-line state (PEM, YAML block scalar, split values). */
 export class StreamRedactor {
+  private source = false;
+
+  constructor(private mode: "strict" | "source" | "patch" = "strict") {
+    this.source = mode === "source";
+  }
+
   private decoder = new TextDecoder("utf-8");
   private buf = "";
   private inPem = false;
@@ -61,6 +67,15 @@ export class StreamRedactor {
   }
 
   private line(raw: string): string {
+    if (this.mode === "patch") {
+      if (raw.startsWith("diff --git ")) this.source = false;
+      if (raw.startsWith("+++ b/")) this.source = isSource(raw.slice(6).trimEnd());
+      if (/^[+ -]/.test(raw)) return raw[0] + this.redactLine(raw.slice(1));
+    }
+    return this.redactLine(raw);
+  }
+
+  private redactLine(raw: string): string {
     const cr = raw.endsWith("\r") ? "\r" : "";
     const line = cr ? raw.slice(0, -1) : raw;
 
@@ -86,6 +101,19 @@ export class StreamRedactor {
     }
 
     const m = KEY_LINE.exec(line);
+    if (this.source) {
+      // Keep declarations with quoted values protected even when a language keyword precedes the name.
+      const assignment = /^(\s*(?:(?:export|const|let|var|private|public|readonly|static)\s+)*[\w$.]+\s*(?::\s*\w+\s*)?=\s*)["'`]/.exec(line);
+      if (assignment && /key|token|secret|pass|credential/i.test(assignment[1])) {
+        return assignment[1] + REDACTION_MARKER + cr;
+      }
+      if (m && !/["'`]/.test(line) && (
+        /\)\s*=>/.test(line) && m[2].startsWith(">") ||
+        /^\s*[\w$]+\([\w$]+:\s*[\w$]+\s*[,)]/.test(line) && !/(?:password|secret|token|key)\s*=/i.test(line) ||
+        /^\s*[\w$]+\s*=\s*[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)+[;,]?\s*$/.test(line) ||
+        /^\s*\w*Permissions?\s*:\s*\d+,?\s*$/.test(line)
+      )) return redactTokens(line) + cr;
+    }
     if (m) {
       const value = m[2].trim();
       if (BLOCK_SCALAR.test(value)) {
@@ -103,7 +131,11 @@ export class StreamRedactor {
   }
 }
 
-export function redactText(text: string): string {
-  const r = new StreamRedactor();
+function isSource(file: string): boolean {
+  return /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|swift|cpp|cs|rb)$/i.test(file);
+}
+
+export function redactText(text: string, options?: { file?: string; patch?: boolean }): string {
+  const r = new StreamRedactor(options?.patch ? "patch" : isSource(options?.file ?? "") ? "source" : "strict");
   return r.feed(text) + r.end();
 }

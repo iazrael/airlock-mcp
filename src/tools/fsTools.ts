@@ -1,3 +1,4 @@
+import ignore from "ignore";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +9,7 @@ import { REDACTION_MARKER, redactText } from "../security/credentialPrivacy.js";
 export interface FsContext {
   root: string;
   backupDir?: string;
+  projectRoot?: string;
 }
 
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", ".next", ".turbo", "coverage"]);
@@ -119,7 +121,7 @@ export function readFile(ctx: FsContext, input: { path: string; start_line?: num
 
   // Redact the full file before slicing so multi-line secrets (PEM, YAML block scalars,
   // multi-line JSON values) cannot be bypassed by requesting a later start_line.
-  const lines = buf.length === 0 ? [] : redactText(buf.toString("utf8")).split("\n");
+  const lines = buf.length === 0 ? [] : redactText(buf.toString("utf8"), { file: p.rel }).split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   const end = Math.min(input.end_line ?? start + 499, start + 499, lines.length);
 
@@ -148,6 +150,32 @@ export function readFile(ctx: FsContext, input: { path: string; start_line?: num
   };
 }
 
+export function readFiles(ctx: FsContext, input: { files: Array<Parameters<typeof readFile>[1]> }) {
+  const results = [];
+  let remaining = 256 * 1024;
+  for (const file of input.files) {
+    try {
+      const result = readFile(ctx, file);
+      const size = Buffer.byteLength(JSON.stringify(result));
+      if (size > remaining) {
+        results.push({ path: file.path, code: "OUTPUT_LIMIT", message: "request fewer lines or files" });
+        continue;
+      }
+      remaining -= size;
+      results.push(result);
+    } catch (e) {
+      if (e instanceof BridgeError) {
+        results.push({ path: file.path, code: e.code, message: e.message });
+      } else {
+        const code = (e as NodeJS.ErrnoException).code ?? "READ_FAILED";
+        console.error("read_files failed", file.path, code);
+        results.push({ path: file.path, code, message: "unable to read file" });
+      }
+    }
+  }
+  return { results };
+}
+
 export function searchText(
   ctx: FsContext,
   input: {
@@ -156,6 +184,7 @@ export function searchText(
     is_regex?: boolean;
     case_sensitive?: boolean;
     file_ext?: string[];
+    glob?: string[];
     max_matches?: number;
   },
 ) {
@@ -182,6 +211,10 @@ export function searchText(
   const extFilter = input.file_ext?.length
     ? new Set(input.file_ext.map((e) => (e.startsWith(".") ? e.toLowerCase() : `.${e.toLowerCase()}`)))
     : null;
+  const include = input.glob?.filter((g) => !g.startsWith("!")) ?? [];
+  const exclude = input.glob?.filter((g) => g.startsWith("!")).map((g) => g.slice(1)) ?? [];
+  const included = ignore().add(include);
+  const excluded = ignore().add(exclude);
   const maxMatches = Math.min(Math.max(input.max_matches ?? 50, 1), MAX_SEARCH_MATCHES);
   const start = resolveSafe(ctx.root, input.path || ".");
   const startStat = statExisting(start.real, start.rel);
@@ -202,6 +235,8 @@ export function searchText(
   const scanFile = (full: string, rel: string): void => {
     if (truncated || budgetExceeded()) return;
     if (isSecretPath(rel)) return;
+    const relative = rel.split(path.sep).join("/");
+    if ((include.length && !included.ignores(relative)) || excluded.ignores(relative)) return;
     if (extFilter && !extFilter.has(path.extname(rel).toLowerCase())) return;
     let stat: fs.Stats;
     try {
@@ -213,7 +248,7 @@ export function searchText(
     const buf = fs.readFileSync(full);
     if (buf.length === 0 || isBinaryBuffer(buf)) return;
     filesScanned++;
-    const lines = redactText(buf.toString("utf8")).split("\n");
+    const lines = redactText(buf.toString("utf8"), { file: rel }).split("\n");
     if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
     for (let i = 0; i < lines.length; i++) {
       if ((i & 255) === 0 && Date.now() > deadline) {
@@ -232,22 +267,59 @@ export function searchText(
     }
   };
 
+  type Rule = { base: string; patterns: ignore.Ignore };
+  const rules: Rule[] = [];
+  const loadRules = (dir: string) => {
+    const file = path.join(dir, ".gitignore");
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size <= MAX_READ_BYTES) {
+      rules.push({ base: dir, patterns: ignore().add(fs.readFileSync(file, "utf8")) });
+    }
+  };
+  const ignored = (full: string, directory: boolean) => {
+    for (let i = rules.length - 1; i >= 0; i--) {
+      const { base, patterns } = rules[i];
+      const rel = path.relative(base, full).split(path.sep).join("/");
+      const match = patterns.test(rel + (directory ? "/" : ""));
+      if (match.ignored || match.unignored) return match.ignored;
+    }
+    return false;
+  };
   const walk = (dir: string): void => {
+    const previous = rules.length;
+    loadRules(dir);
     if (truncated || budgetExceeded()) return;
     for (const d of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (truncated || budgetExceeded()) return;
       const full = path.join(dir, d.name);
       const rel = path.relative(realRoot, full);
+      if (ignored(full, d.isDirectory())) continue;
       if (d.isDirectory()) {
-        if (SKIP_DIRS.has(d.name) || isSecretPath(rel)) continue;
+        if (SKIP_DIRS.has(d.name) || [".worktrees", "_worktrees", ".codegraph"].includes(d.name) || isSecretPath(rel)) continue;
         walk(full);
       } else if (d.isFile()) {
         // symlinks are skipped (d.isFile() is false for symlinks)
         scanFile(full, rel);
       }
     }
+    rules.length = previous;
   };
 
+  // Preserve ancestor rules for a scoped search. An explicit worktree starts its own ignore chain.
+  const projectRoot = ctx.projectRoot ?? realRoot;
+  let dir = startStat.isDirectory() ? start.real : path.dirname(start.real);
+  while (dir !== projectRoot && !fs.existsSync(path.join(dir, ".git"))) {
+    const parent = path.dirname(dir);
+    if (parent === dir) throw new BridgeError("PATH_OUTSIDE_WORKSPACE", "invalid search root");
+    dir = parent;
+  }
+  for (const part of path.relative(dir, start.real).split(path.sep).filter(Boolean)) {
+    loadRules(dir);
+    dir = path.join(dir, part);
+    if (ignored(dir, dir !== start.real || startStat.isDirectory())) {
+      return { root: start.rel, matches, truncated, files_scanned: filesScanned };
+    }
+  }
   if (startStat.isFile()) {
     scanFile(start.real, start.rel);
   } else if (startStat.isDirectory()) {

@@ -78,8 +78,8 @@ function guardWord(value: string, what: string): void {
   }
 }
 
-function formatGitOutput(stdout: string, stderr: string) {
-  let out = redactText(stdout);
+function formatGitOutput(stdout: string, stderr: string, patch = false) {
+  let out = redactText(stdout, { patch });
   let err = redactText(stderr);
   let truncated = false;
   if (out.length > MAX_GIT_OUTPUT_CHARS) {
@@ -210,7 +210,7 @@ async function git(cwd: string, args: string[], extraEnv: Record<string, string>
       env,
       maxBuffer: MAX_GIT_BUFFER_BYTES,
     });
-    return formatGitOutput(stdout, stderr);
+    return formatGitOutput(stdout, stderr, args[0] === "diff" || args[0] === "show");
   } catch (e) {
     const err = e as { stdout?: string; stderr?: string; message: string };
     throw new BridgeError("GIT_FAILED", formatGitErrorDetail(err.stderr || err.stdout || err.message));
@@ -381,4 +381,32 @@ export async function gitPush(
   const refspec = `refs/heads/${input.branch}:refs/heads/${input.branch}`;
   const args = ["push", ...(input.set_upstream ? ["-u"] : []), "origin", refspec];
   return git(dir, args, extraEnv, timeoutS * 1000);
+}
+
+export async function listWorktrees(root: string) {
+  if (!fs.existsSync(path.join(root, ".git"))) return [];
+  const { stdout } = await run("git", ["worktree", "list", "--porcelain", "-z"], {
+    cwd: root, env: cleanGitEnv({}), maxBuffer: MAX_GIT_BUFFER_BYTES, timeout: 3000,
+  });
+  const worktrees = [];
+  for (const record of stdout.split("\0\0")) {
+    const fields = record.split("\0");
+    if (!fields[0].startsWith("worktree ") || fields.some((f) => f.startsWith("prunable"))) continue;
+    const dir = fields[0].slice(9);
+    const rel = path.relative(root, dir);
+    if (rel === ".." || rel.startsWith(".." + path.sep) || !fs.existsSync(dir)) continue;
+    try {
+      const safe = resolveSafe(root, rel, { write: true });
+      const branch = fields.find((f) => f.startsWith("branch "))?.slice(7).replace(/^refs\/heads\//, "");
+      worktrees.push({
+        path: redactText(safe.rel || "."),
+        branch: branch ? redactText(branch) : null,
+        head: fields.find((f) => f.startsWith("HEAD "))?.slice(5) ?? null,
+      });
+    } catch (e) {
+      if (!(e instanceof BridgeError)) throw e;
+      // Do not advertise inaccessible worktrees.
+    }
+  }
+  return worktrees;
 }
