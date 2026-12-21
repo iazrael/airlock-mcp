@@ -56,6 +56,8 @@ npm test
 npm start
 ```
 
+> **版本维护约定**：服务端 `serverInfo.version` 自动读取 [package.json](package.json) 的 `version`。每次新增或修改对外功能、工具 Schema 或协议行为时，需同步递增 `package.json` 版本号并重新构建重启，方便客户端（如 Gemini）识别更新。
+
 后台常驻运行示例：
 
 ```bash

@@ -958,6 +958,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       expect(initBody.result.serverInfo).toMatchObject({
         name: "airlock",
         title: "Airlock",
+        version: "1.0.0",
         icons: [
           { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["128x128"] },
           { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon-64\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["64x64"] },

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { createFile, editFile, editFiles, listDir, readFile, searchText, type FsContext } from "./tools/fsTools.js";
@@ -26,11 +27,15 @@ async function wrap(fn: () => unknown | Promise<unknown>) {
   }
 }
 
+const PKG_VERSION: string = (JSON.parse(
+  fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+) as { version: string }).version;
+
 export function createMcpServer(deps: McpDeps): McpServer {
   const server = new McpServer({
     name: "airlock",
     title: "Airlock",
-    version: "0.2.0",
+    version: PKG_VERSION,
     ...(deps.icons?.length ? { icons: deps.icons } : {}),
   });
 
