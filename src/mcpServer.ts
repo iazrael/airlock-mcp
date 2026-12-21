@@ -25,7 +25,7 @@ async function wrap(fn: () => unknown | Promise<unknown>) {
 }
 
 export function createMcpServer(deps: McpDeps): McpServer {
-  const server = new McpServer({ name: "remote-mcp-bridge", version: "0.2.0" });
+  const server = new McpServer({ name: "airlock-mcp", version: "0.2.0" });
 
   const rootFor = (project: string): string => {
     const r = deps.roots[project];

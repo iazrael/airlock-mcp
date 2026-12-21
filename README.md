@@ -1,6 +1,6 @@
-# remote-mcp-bridge
+# airlock-mcp
 
-自托管的 TypeScript 远程 MCP 桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
+自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，建议在客户端命名为 `@Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
 > 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 34 条 Vitest 安全与端到端验收用例。
 

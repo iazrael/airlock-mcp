@@ -48,7 +48,7 @@ export function createBridge(cfg: BridgeConfig) {
   const baseUrl = cfg.publicBaseUrl.replace(/\/+$/, "");
   const oauth = new OAuthServer({ baseUrl, pathSecret: cfg.pathSecret, storePath: path.join(cfg.dataDir, "oauth_store.json") });
   const jobs = new JobManager(cfg.gitPushPrefixes, cfg.jobTempRoot);
-  const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".remote-mcp-bridge", "backups");
+  const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   const sessions = new Map<string, SessionEntry>();
 
   const runHousekeeping = () => {

@@ -59,7 +59,7 @@ const bridge = createBridge({
 });
 
 await bridge.listen();
-console.log(`remote-mcp-bridge listening on ${process.env.HOST ?? "127.0.0.1"}:${process.env.PORT ?? 8787}`);
+console.log(`airlock-mcp listening on ${process.env.HOST ?? "127.0.0.1"}:${process.env.PORT ?? 8787}`);
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => void bridge.close().then(() => process.exit(0)));

@@ -287,7 +287,7 @@ export function editFile(
     throw new BridgeError("CONTENT_TOO_LARGE", "resulting file exceeds 5MiB write limit");
   }
 
-  const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".remote-mcp-bridge", "backups");
+  const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const backup_path = makeBackupPath(backupDir, p.rel);
   fs.copyFileSync(p.real, backup_path);
@@ -348,7 +348,7 @@ export function editFiles(
     state.replacements += count;
   }
 
-  const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".remote-mcp-bridge", "backups");
+  const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const backups = [...files.values()].map((file) => {
     const backup_path = makeBackupPath(backupDir, file.path);

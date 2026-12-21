@@ -210,10 +210,10 @@ export async function gitWrite(root: string, input: GitWriteInput) {
       const ident: Record<string, string> = (await hasGitUserEmail(dir))
         ? {}
         : {
-          GIT_AUTHOR_NAME: "remote-mcp-bridge",
-          GIT_AUTHOR_EMAIL: "bridge@localhost",
-          GIT_COMMITTER_NAME: "remote-mcp-bridge",
-          GIT_COMMITTER_EMAIL: "bridge@localhost",
+          GIT_AUTHOR_NAME: "airlock-mcp",
+          GIT_AUTHOR_EMAIL: "airlock@localhost",
+          GIT_COMMITTER_NAME: "airlock-mcp",
+          GIT_COMMITTER_EMAIL: "airlock@localhost",
         };
       return git(dir, ["commit", "-m", input.message], ident);
     }
