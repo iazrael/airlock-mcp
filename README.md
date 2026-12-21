@@ -4,14 +4,14 @@
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
-> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 35 条 Vitest 安全与端到端验收用例。
+> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 55 条 Vitest 安全与端到端验收用例。
 
 ## 使用效果
 
 Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定义连接器后，Agent 就能调用获准的工具操作本机工作区。同一个链接也适用于支持远程 MCP 的 ChatGPT 和 claude.ai。
 
 <p align="center">
-  <img src="assets/gemini_connector_permissions.png" width="400" alt="Gemini 网页端 Airlock 连接器权限面板：只读与写入/删除各 7 个工具逐项授权" />
+  <img src="assets/gemini_connector_permissions.png" width="400" alt="Gemini 网页端 Airlock 连接器权限面板：只读与写入/删除工具逐项授权" />
   <img src="assets/gemini_tools_overview.png" width="400" alt="Gemini 对话中展示 Airlock 工具及用途" />
 </p>
 
