@@ -16,7 +16,7 @@ export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commi
 
 export interface GitReadInput {
   action: GitReadAction;
-  worktree_name?: string;
+  cwd?: string;
   paths?: string[];
   ref?: string;
   staged?: boolean;
@@ -26,7 +26,8 @@ export interface GitReadInput {
 
 export interface GitWriteInput {
   action: GitWriteAction;
-  worktree_name: string;
+  cwd: string;
+  branch?: string;
   paths?: string[];
   message?: string;
   ref?: string;
@@ -81,79 +82,44 @@ async function hasGitUserEmail(cwd: string): Promise<boolean> {
   }
 }
 
-async function verifyRealWorktree(dir: string, name: string): Promise<void> {
-  // Every git linked worktree has a `.git` file (not directory) pointing to the worktree admin dir,
-  // and `git rev-parse --show-toplevel` resolves strictly to `dir` (not the parent main repo).
+function resolveExistingDir(root: string, cwd: string | undefined, write: boolean): string {
+  const p = resolveSafe(root, cwd || ".", { write });
+  const st = fs.statSync(p.real, { throwIfNoEntry: false });
+  if (!st || !st.isDirectory()) {
+    throw new BridgeError("PATH_NOT_FOUND", `directory not found: ${p.rel || "."}`);
+  }
+  return p.real;
+}
+
+async function verifyLinkedWorktree(dir: string, rel: string): Promise<void> {
   const dotGit = fs.lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false });
   if (!dotGit || !dotGit.isFile()) {
-    throw new BridgeError("WORKTREE_NOT_FOUND", `"_worktrees/${name}" is not a git worktree; create it via git_write worktree_add`);
+    throw new BridgeError("WORKTREE_NOT_FOUND", `"${rel}" is not a linked git worktree`);
   }
   try {
     const { stdout } = await run("git", ["-c", "core.hooksPath=/dev/null", "rev-parse", "--show-toplevel"], {
       cwd: dir,
       env: cleanGitEnv(),
     });
-    const top = fs.realpathSync.native(stdout.trim());
-    if (top !== dir) {
-      throw new BridgeError("GIT_BLOCKED", `worktree "${name}" resolves outside _worktrees/${name}`);
+    if (fs.realpathSync.native(stdout.trim()) !== dir) {
+      throw new BridgeError("GIT_BLOCKED", `worktree "${rel}" resolves outside its directory`);
     }
   } catch (e) {
     if (e instanceof BridgeError) throw e;
-    throw new BridgeError("WORKTREE_NOT_FOUND", `"_worktrees/${name}" is not a valid git worktree`);
+    throw new BridgeError("WORKTREE_NOT_FOUND", `"${rel}" is not a valid git worktree`);
   }
-}
-
-async function worktreeDir(
-  root: string,
-  name: string | undefined,
-  opts: { createBase?: boolean; mustExist?: boolean } = {},
-): Promise<string> {
-  if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..")) {
-    throw new BridgeError("GIT_BLOCKED", "worktree_name must match [A-Za-z0-9][A-Za-z0-9._-]* without '..' (bare name, e.g. 'feat-x')");
-  }
-  const realRoot = fs.realpathSync.native(root);
-  const base = path.join(realRoot, "_worktrees");
-  const baseStat = fs.lstatSync(base, { throwIfNoEntry: false });
-  if (baseStat && (baseStat.isSymbolicLink() || !baseStat.isDirectory())) {
-    throw new BridgeError("GIT_BLOCKED", "_worktrees must be a real directory, not a symlink");
-  }
-  if (opts.createBase && !baseStat) fs.mkdirSync(base, { recursive: true });
-
-  const rel = path.join("_worktrees", name);
-  const p = resolveSafe(root, rel, { write: !opts.mustExist });
-  const expected = path.join(realRoot, "_worktrees", name);
-  if (p.real !== expected) {
-    throw new BridgeError("GIT_BLOCKED", "worktree path resolves outside _worktrees/");
-  }
-
-  if (opts.mustExist) {
-    const dirStat = fs.lstatSync(p.real, { throwIfNoEntry: false });
-    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      throw new BridgeError("WORKTREE_NOT_FOUND", `worktree "${name}" does not exist under _worktrees/`);
-    }
-    await verifyRealWorktree(p.real, name);
-  }
-  return p.real;
 }
 
 function resolveTargetPaths(
   targetDir: string,
-  worktreeName: string | undefined,
   rawPaths: string[] | undefined,
   opts: { write: boolean; allowRootDot: boolean },
 ): string[] {
-  const prefix = worktreeName ? `_worktrees/${worktreeName}` : null;
   return (rawPaths ?? []).map((p) => {
     guardWord(p, "path");
     // Reject git pathspec magic like `:(top).env` which could bypass secret-path checks
     if (p.startsWith(":")) {
       throw new BridgeError("GIT_BLOCKED", `pathspec magic "${p}" is not allowed`);
-    }
-    if (prefix && (p === prefix || p.startsWith(`${prefix}/`))) {
-      throw new BridgeError(
-        "PATH_INVALID",
-        `paths must be relative to worktree "${worktreeName}" root (strip "${prefix}/" prefix)`,
-      );
     }
     const rel = resolveSafe(targetDir, p, { write: opts.write }).rel;
     if (rel === "") {
@@ -175,20 +141,15 @@ export async function gitRead(root: string, input: GitReadInput) {
   if (!READ_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `read action "${action}" is not supported`);
   if (input.ref !== undefined) guardWord(input.ref, "ref");
 
-  const realRoot = fs.realpathSync.native(root);
-  if (input.action === "worktree_list") {
-    return git(realRoot, ["worktree", "list"]);
-  }
-
-  const cwd = input.worktree_name
-    ? await worktreeDir(root, input.worktree_name, { mustExist: true })
-    : realRoot;
+  const cwd = resolveExistingDir(root, input.cwd, false);
 
   switch (input.action) {
+    case "worktree_list":
+      return git(cwd, ["worktree", "list"]);
     case "status":
       return git(cwd, ["status", "--short", "--branch"]);
     case "diff": {
-      const rels = resolveTargetPaths(cwd, input.worktree_name, input.paths, { write: false, allowRootDot: true });
+      const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
       const args = ["diff"];
       if (input.staged) args.push("--cached");
       if (input.stat_only) args.push("--stat");
@@ -213,27 +174,38 @@ export async function gitWrite(root: string, input: GitWriteInput) {
   const action = input.action as string;
   guardWord(action, "action");
   if (!WRITE_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `write action "${action}" is not supported`);
+  if (!input.cwd) throw new BridgeError("PATH_INVALID", 'cwd is required for git_write (pass "." for the workspace root or a worktree path like ".worktrees/feat")');
   if (input.ref !== undefined) guardWord(input.ref, "ref");
 
   const realRoot = fs.realpathSync.native(root);
 
   switch (input.action) {
     case "worktree_add": {
-      const dir = await worktreeDir(root, input.worktree_name, { createBase: true });
-      return git(realRoot, ["worktree", "add", "-b", `wt/${input.worktree_name}`, dir, ...(input.ref ? [input.ref] : [])]);
+      const p = resolveSafe(root, input.cwd, { write: true });
+      if (p.real === realRoot) throw new BridgeError("PATH_INVALID", "worktree path must be a subdirectory inside workspace");
+      const branch = input.branch ?? `wt/${path.basename(p.real)}`;
+      guardWord(branch, "branch");
+      if (!branch || branch.includes("..")) {
+        throw new BridgeError("GIT_BLOCKED", `branch "${branch}" is not allowed`);
+      }
+      fs.mkdirSync(path.dirname(p.real), { recursive: true });
+      return git(realRoot, ["worktree", "add", "-b", branch, p.real, ...(input.ref ? [input.ref] : [])]);
     }
     case "worktree_remove": {
-      const dir = await worktreeDir(root, input.worktree_name, { mustExist: true });
+      const p = resolveSafe(root, input.cwd, { write: true });
+      if (p.real === realRoot) throw new BridgeError("GIT_BLOCKED", "cannot remove workspace root");
+      const dir = resolveExistingDir(root, input.cwd, true);
+      await verifyLinkedWorktree(dir, p.rel);
       return git(realRoot, ["worktree", "remove", "--force", dir]);
     }
     case "add": {
-      const dir = await worktreeDir(root, input.worktree_name, { mustExist: true });
-      const rels = resolveTargetPaths(dir, input.worktree_name, input.paths, { write: true, allowRootDot: false });
+      const dir = resolveExistingDir(root, input.cwd, true);
+      const rels = resolveTargetPaths(dir, input.paths, { write: true, allowRootDot: false });
       if (rels.length === 0) throw new BridgeError("GIT_BLOCKED", "paths required for add");
       return git(dir, ["add", "--", ...rels]);
     }
     case "commit": {
-      const dir = await worktreeDir(root, input.worktree_name, { mustExist: true });
+      const dir = resolveExistingDir(root, input.cwd, true);
       if (!input.message) throw new BridgeError("GIT_BLOCKED", "message required for commit");
       const ident: Record<string, string> = (await hasGitUserEmail(dir))
         ? {}

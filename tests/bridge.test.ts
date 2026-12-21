@@ -679,10 +679,10 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     fs.writeFileSync(path.join(repo, "f.txt"), "1\n");
     g("add", "."); g("commit", "-q", "-m", "init");
     g("remote", "add", "origin", bare);
-    await gitWrite(repo, { action: "worktree_add", worktree_name: "ship" });
-    fs.writeFileSync(path.join(repo, "_worktrees", "ship", "s.txt"), "s\n");
-    await gitWrite(repo, { action: "add", worktree_name: "ship", paths: ["s.txt"] });
-    await gitWrite(repo, { action: "commit", worktree_name: "ship", message: "ship it" });
+    await gitWrite(repo, { action: "worktree_add", cwd: ".worktrees/ship" });
+    fs.writeFileSync(path.join(repo, ".worktrees", "ship", "s.txt"), "s\n");
+    await gitWrite(repo, { action: "add", cwd: ".worktrees/ship", paths: ["s.txt"] });
+    await gitWrite(repo, { action: "commit", cwd: ".worktrees/ship", message: "ship it" });
     const s = await jobs.start({ root: repo, command: "git", args: ["push", "origin", "wt/ship"], wait_seconds: 10 });
     expect(s.status).toBe("completed");
     const branches = execFileSync("git", ["-C", bare, "branch", "--list", "wt/ship"], { encoding: "utf8" });
@@ -768,66 +768,68 @@ describe("6. split git_read & git_write sandbox", () => {
     g("add", "."); g("commit", "-q", "-m", "init");
   });
 
-  it("supports worktree-targeted git_read (status/diff/staged/log/show) and git_write lifecycle", async () => {
+  it("supports git_read and git_write on any in-project directory/worktree (.worktrees, nested, or main repo)", async () => {
     expect((await gitRead(repo, { action: "status" })).stdout).toContain("main");
-    await gitWrite(repo, { action: "worktree_add", worktree_name: "feat" });
-    const wt = path.join(repo, "_worktrees", "feat");
+    await gitWrite(repo, { action: "worktree_add", cwd: ".worktrees/bot-memory", branch: "feat/bot-memory" });
+    const wt = path.join(repo, ".worktrees", "bot-memory");
     fs.writeFileSync(path.join(wt, "f.txt"), "2\n");
     fs.writeFileSync(path.join(wt, "new.txt"), "n\n");
 
-    // git_read with worktree_name actually inspects the worktree, NOT main repo
+    // git_read with cwd inspects .worktrees/bot-memory directly, NOT main repo
     expect((await gitRead(repo, { action: "diff" })).stdout).toBe("");
-    const wtDiff = await gitRead(repo, { action: "diff", worktree_name: "feat" });
+    const wtDiff = await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory" });
     expect(wtDiff.stdout).toContain("+2");
-    const wtStatus = await gitRead(repo, { action: "status", worktree_name: "feat" });
-    expect(wtStatus.stdout).toContain("wt/feat");
+    const wtStatus = await gitRead(repo, { action: "status", cwd: ".worktrees/bot-memory" });
+    expect(wtStatus.stdout).toContain("feat/bot-memory");
     expect(wtStatus.stdout).toContain("new.txt");
 
-    // passing _worktrees/<name>/ prefix or "." in add paths gives a clear PATH_INVALID error; diff "." works
-    await expect(gitWrite(repo, { action: "add", worktree_name: "feat", paths: ["_worktrees/feat/new.txt"] }))
+    // passing "." in add paths gives PATH_INVALID; diff "." works
+    await expect(gitWrite(repo, { action: "add", cwd: ".worktrees/bot-memory", paths: ["."] }))
       .rejects.toThrow(/PATH_INVALID/);
-    await expect(gitWrite(repo, { action: "add", worktree_name: "feat", paths: ["."] }))
-      .rejects.toThrow(/PATH_INVALID/);
-    expect((await gitRead(repo, { action: "diff", worktree_name: "feat", paths: ["."] })).stdout).toContain("+2");
-    expect((await gitRead(repo, { action: "show", worktree_name: "feat", ref: "", stat_only: true })).stdout).toContain("init");
+    expect((await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory", paths: ["."] })).stdout).toContain("+2");
+    expect((await gitRead(repo, { action: "show", cwd: ".worktrees/bot-memory", ref: "", stat_only: true })).stdout).toContain("init");
 
-    await gitWrite(repo, { action: "add", worktree_name: "feat", paths: ["f.txt", "new.txt"] });
-    const staged = await gitRead(repo, { action: "diff", worktree_name: "feat", staged: true, stat_only: true });
+    await gitWrite(repo, { action: "add", cwd: ".worktrees/bot-memory", paths: ["f.txt", "new.txt"] });
+    const staged = await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory", staged: true, stat_only: true });
     expect(staged.stdout).toContain("new.txt");
 
-    await gitWrite(repo, { action: "commit", worktree_name: "feat", message: "add new" });
-    const wtLog = await gitRead(repo, { action: "log", worktree_name: "feat", limit: 5 });
+    await gitWrite(repo, { action: "commit", cwd: ".worktrees/bot-memory", message: "add new" });
+    const wtLog = await gitRead(repo, { action: "log", cwd: ".worktrees/bot-memory", limit: 5 });
     expect(wtLog.stdout).toContain("add new");
-    const wtShow = await gitRead(repo, { action: "show", worktree_name: "feat", stat_only: true });
+    const wtShow = await gitRead(repo, { action: "show", cwd: ".worktrees/bot-memory", stat_only: true });
     expect(wtShow.stdout).toContain("new.txt");
 
-    expect((await gitRead(repo, { action: "worktree_list" })).stdout).toContain("_worktrees/feat");
-    await gitWrite(repo, { action: "worktree_remove", worktree_name: "feat" });
-    await expect(gitRead(repo, { action: "status", worktree_name: "feat" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
+    expect((await gitRead(repo, { action: "worktree_list" })).stdout).toContain(".worktrees/bot-memory");
+    await gitWrite(repo, { action: "worktree_remove", cwd: ".worktrees/bot-memory" });
+    await expect(gitRead(repo, { action: "status", cwd: ".worktrees/bot-memory" })).rejects.toThrow(/PATH_NOT_FOUND/);
+
+    // git_write add/commit also works directly in project root (main repo) when cwd is explicitly "."
+    fs.writeFileSync(path.join(repo, "main-edit.txt"), "ok\n");
+    await gitWrite(repo, { action: "add", cwd: ".", paths: ["main-edit.txt"] });
+    await gitWrite(repo, { action: "commit", cwd: ".", message: "main commit" });
+    expect((await gitRead(repo, { action: "log", limit: 1 })).stdout).toContain("main commit");
   });
 
-  it("throws GIT_FAILED on git command error and hard-blocks unsafe actions/paths", async () => {
+  it("throws GIT_FAILED on git command error and hard-blocks unsafe actions, escapes, and non-worktree remove", async () => {
     await expect(gitRead(repo, { action: "show", ref: "nonexistentref999" })).rejects.toThrow(/GIT_FAILED/);
     for (const action of ["push", "remote", "fetch", "pull", "config", "-c"]) {
       await expect(gitRead(repo, { action: action as never })).rejects.toThrow(/GIT_BLOCKED/);
-      await expect(gitWrite(repo, { action: action as never, worktree_name: "x" })).rejects.toThrow(/GIT_BLOCKED/);
+      await expect(gitWrite(repo, { action: action as never, cwd: "." })).rejects.toThrow(/GIT_BLOCKED/);
     }
+    await expect(gitWrite(repo, { action: "commit", cwd: "", message: "nope" })).rejects.toThrow(/PATH_INVALID/);
+    await expect(gitWrite(repo, { action: "worktree_add", cwd: ".worktrees/a..b" })).rejects.toThrow(/GIT_BLOCKED/);
     await expect(gitRead(repo, { action: "diff", ref: "--no-index" })).rejects.toThrow(/GIT_BLOCKED/);
-    await expect(gitWrite(repo, { action: "worktree_add", worktree_name: "../escape" })).rejects.toThrow(/GIT_BLOCKED/);
-    await expect(gitWrite(repo, { action: "worktree_add", worktree_name: "a..b" })).rejects.toThrow(/GIT_BLOCKED/);
-    await expect(gitWrite(repo, { action: "add", worktree_name: "x", paths: ["--contents"] })).rejects.toThrow(/WORKTREE_NOT_FOUND|GIT_BLOCKED/);
-    // pathspec magic like `:(top).env` must never bypass secret-path checks
+    await expect(gitWrite(repo, { action: "worktree_add", cwd: "../escape" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    await expect(gitWrite(repo, { action: "add", cwd: "../escape", paths: ["a"] })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    await expect(gitWrite(repo, { action: "add", cwd: ".", paths: ["--contents"] })).rejects.toThrow(/GIT_BLOCKED/);
     await expect(gitRead(repo, { action: "diff", paths: [":(top).env"] })).rejects.toThrow(/GIT_BLOCKED/);
-    // plain directory under _worktrees/ (without real git worktree .git file) must NOT write to main repo
-    fs.mkdirSync(path.join(repo, "_worktrees", "fake"), { recursive: true });
-    fs.writeFileSync(path.join(repo, "_worktrees", "fake", "pwn.txt"), "pwn\n");
-    await expect(gitWrite(repo, { action: "add", worktree_name: "fake", paths: ["pwn.txt"] })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
-    await expect(gitWrite(repo, { action: "commit", worktree_name: "fake", message: "pwn" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
-    await expect(gitRead(repo, { action: "status", worktree_name: "fake" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
-    fs.rmSync(path.join(repo, "_worktrees", "fake"), { recursive: true, force: true });
-    fs.mkdirSync(path.join(repo, "_worktrees"), { recursive: true });
-    fs.symlinkSync(tmp, path.join(repo, "_worktrees", "linked"));
-    await expect(gitWrite(repo, { action: "worktree_add", worktree_name: "linked" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE|GIT_BLOCKED/);
+    // worktree_remove refuses workspace root and plain non-worktree directories
+    await expect(gitWrite(repo, { action: "worktree_remove", cwd: "." })).rejects.toThrow(/GIT_BLOCKED/);
+    fs.mkdirSync(path.join(repo, "plain-dir"), { recursive: true });
+    await expect(gitWrite(repo, { action: "worktree_remove", cwd: "plain-dir" })).rejects.toThrow(/WORKTREE_NOT_FOUND/);
+    fs.rmSync(path.join(repo, "plain-dir"), { recursive: true, force: true });
+    fs.symlinkSync(tmp, path.join(repo, "linked-wt"));
+    await expect(gitWrite(repo, { action: "worktree_add", cwd: "linked-wt" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE/);
   });
 });
 

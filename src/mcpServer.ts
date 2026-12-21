@@ -152,13 +152,14 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("git_read", {
     annotations: RO,
     description:
-      "Read-only git inspection on the main workspace or a specific worktree under _worktrees/<worktree_name>. " +
-      "Supports status, diff, log, show, and worktree_list. Hooks are disabled and output is redacted and capped at 200KiB.",
+      "Read-only git inspection on any directory or worktree inside the selected project (e.g. main repo, '.worktrees/foo', '_worktrees/bar'). " +
+      "Supports status, diff, log, show, and worktree_list. Hooks are disabled and output is redacted and capped at 200KiB. " +
+      "Prefer this over job_start for read-only git commands.",
     inputSchema: {
       ...projectParam,
       action: z.enum(["status", "diff", "log", "show", "worktree_list"]).describe("Read-only git operation to run."),
-      worktree_name: z.string().optional().describe('Optional bare worktree name (e.g. "feat-x", without "wt/" or "_worktrees/"). Targets _worktrees/<worktree_name> for status/diff/log/show; omitted = main repo.'),
-      paths: z.array(z.string()).optional().describe("Optional path filters for diff, relative to the target repo (main repo or selected worktree root — do NOT prepend _worktrees/<name>/)."),
+      cwd: z.string().optional().describe('Workspace-relative directory or worktree path (default "."; e.g. ".worktrees/bot-memory" or "_worktrees/feat").'),
+      paths: z.array(z.string()).optional().describe("Optional path filters for diff, relative to cwd."),
       ref: z.string().optional().describe('Optional git ref/commit/range for diff, log, or show (default "HEAD" for show; must not start with "-").'),
       staged: z.boolean().optional().describe("For diff only: inspect staged changes (--cached; default false)."),
       stat_only: z.boolean().optional().describe("For diff or show: return only --stat summary instead of full patch (default false)."),
@@ -168,13 +169,14 @@ export function createMcpServer(deps: McpDeps): McpServer {
 
   server.registerTool("git_write", {
     description:
-      "Controlled git write operations restricted strictly to _worktrees/<worktree_name> (never writes to the main repo). " +
-      "worktree_add creates branch wt/<worktree_name> at _worktrees/<worktree_name>. No push/remote/fetch/pull/config (use job_start for sanctioned git push).",
+      "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
+      "Supports worktree_add, worktree_remove, add, and commit. No push/remote/fetch/pull/config (use job_start for sanctioned git push).",
     inputSchema: {
       ...projectParam,
-      action: z.enum(["worktree_add", "worktree_remove", "add", "commit"]).describe("Write git operation to run inside _worktrees/<worktree_name>."),
-      worktree_name: z.string().describe('Bare worktree name matching [A-Za-z0-9][A-Za-z0-9._-]* (e.g. "feat-x", NOT "wt/feat-x" or "_worktrees/feat-x").'),
-      paths: z.array(z.string()).optional().describe('Required for action="add": explicit file or subdirectory paths relative to _worktrees/<worktree_name> root (e.g. ["src/a.ts"]; do NOT pass "." or prepend "_worktrees/<name>/").'),
+      action: z.enum(["worktree_add", "worktree_remove", "add", "commit"]).describe("Write git operation to run."),
+      cwd: z.string().min(1).describe('Required workspace-relative target directory or worktree path (pass "." for the main repo, or a worktree path like ".worktrees/bot-memory").'),
+      branch: z.string().optional().describe('Optional new branch name for action="worktree_add" (defaults to "wt/<basename of cwd>").'),
+      paths: z.array(z.string()).optional().describe('Required for action="add": explicit file or subdirectory paths relative to cwd (do NOT pass ".").'),
       message: z.string().optional().describe('Required for action="commit": commit message.'),
       ref: z.string().optional().describe('Optional base ref for action="worktree_add" (defaults to HEAD).'),
     },

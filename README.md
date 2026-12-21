@@ -15,7 +15,7 @@
 | 项目发现 | `list_projects` | 只读 (`RO`) | 列出所有可用 `project` 名称 |
 | 文件浏览与搜索 | `list_dir`、`read_file`、`search_text` | 只读 (`RO`) | 列目录、带行号读文件、纯 Node 只读代码搜索 |
 | 可逆编辑 | `edit_file`、`edit_files`、`create_file` | 可逆写 | 精确替换、跨文件/同文件多处原子编辑（先备份）、仅新建文件 |
-| 受控 Git | `git_read` / `git_write` | 只读 (`RO`) / 破坏性 | 主仓或指定 worktree 只读查询；写操作锁死 `_worktrees/` |
+| 受控 Git | `git_read` / `git_write` | 只读 (`RO`) / 破坏性 | 工作区内任意目录/worktree 只读查询与受控写（经 `cwd` 定位，不限目录名格式） |
 | 净室任务 | `job_start`、`job_status`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 无 shell 子进程执行（支持 `wait_seconds` 短阻塞）、进程组强杀、任务列表 |
 
 - **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、全链路流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份。
