@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { OAuthServer } from "../src/auth/oauth21.js";
 import { StreamRedactor, redactText } from "../src/security/credentialPrivacy.js";
 import { resolveSafe } from "../src/security/pathGuard.js";
-import { createFile, editFile, editFiles, listDir, pruneBackups, readFile, searchText } from "../src/tools/fsTools.js";
+import { createFile, editFiles, listDir, pruneBackups, readFiles, searchText } from "../src/tools/fsTools.js";
 import { gitPush, gitRead, gitWrite } from "../src/tools/gitTools.js";
 import { JobManager, jobEnv, validateCommand } from "../src/jobs/jobManager.js";
 import { createBridge } from "../src/app.js";
@@ -204,28 +204,29 @@ fs.writeFileSync(path.join(ws2, ".env"), "TOKEN=proj2secret");
 fs.symlinkSync(outside, path.join(ws2, "link2.txt"));
 execFileSync("git", ["init", "-q", "-b", "main"], { cwd: ws2, stdio: "ignore" });
 
-describe("3. path traversal, symlink escape, read_file & list_dir", () => {
+describe("3. path traversal, symlink escape, read_files & list_dir", () => {
   it("rejects traversal, secret files, and binary files", () => {
     for (const p of ["../outside.txt", ".env", ".ssh/id_rsa", ".SSH/id_rsa", "cert.pem", "/etc/passwd", "/"]) {
       expect(() => resolveSafe(ws, p), p).toThrow(/PATH_/);
     }
     expect(() => resolveSafe(ws, ".GIT/config", { write: true })).toThrow(/PATH_FORBIDDEN/);
-    expect(() => readFile(ctx, { path: ".env" })).toThrow(/PATH_FORBIDDEN/);
-    expect(() => readFile(ctx, { path: "binary.bin" })).toThrow(/BINARY_FILE/);
-    expect(() => readFile(ctx, { path: "does-not-exist.txt" })).toThrow(/PATH_NOT_FOUND/);
+    const badReads = readFiles(ctx, {
+      files: [{ path: ".env" }, { path: "binary.bin" }, { path: "does-not-exist.txt" }],
+    }).results;
+    expect(badReads.map((r) => ("code" in r ? r.code : null))).toEqual(["PATH_FORBIDDEN", "BINARY_FILE", "PATH_NOT_FOUND"]);
     expect(() => listDir(ctx, { path: "no-such-dir" })).toThrow(/PATH_NOT_FOUND/);
     expect(() => listDir(ctx, { path: "a.txt" })).toThrow(/NOT_A_DIR/);
   });
 
   it("rejects symlinks resolving outside or to secrets (read and edit)", () => {
-    expect(() => readFile(ctx, { path: "link.txt" })).toThrow(/PATH_OUTSIDE_WORKSPACE/);
-    expect(() => editFile(ctx, { path: "link.txt", old_text: "outside", new_text: "x" })).toThrow(/PATH_OUTSIDE_WORKSPACE/);
-    expect(() => readFile(ctx, { path: "envlink.txt" })).toThrow(/PATH_FORBIDDEN/);
+    const symReads = readFiles(ctx, { files: [{ path: "link.txt" }, { path: "envlink.txt" }] }).results;
+    expect(symReads.map((r) => ("code" in r ? r.code : null))).toEqual(["PATH_OUTSIDE_WORKSPACE", "PATH_FORBIDDEN"]);
+    expect(() => editFiles(ctx, { edits: [{ path: "link.txt", old_text: "outside", new_text: "x" }] })).toThrow(/PATH_OUTSIDE_WORKSPACE/);
     expect(fs.readFileSync(outside, "utf8")).toBe("outside");
   });
 
   it("reads files with 1-based line prefixes, defaults to 500 lines, and handles out-of-range start_line", () => {
-    expect(readFile(ctx, { path: "a.txt" })).toMatchObject({
+    expect(readFiles(ctx, { files: [{ path: "a.txt" }] }).results[0]).toMatchObject({
       start_line: 1,
       end_line: 2,
       lines_returned: 2,
@@ -233,12 +234,13 @@ describe("3. path traversal, symlink escape, read_file & list_dir", () => {
       content: "1|hello\n2|world",
       truncated: false,
     });
-    const longRes = readFile(ctx, { path: "long.txt" });
+    const longRes = readFiles(ctx, { files: [{ path: "long.txt" }] }).results[0];
+    if ("code" in longRes) throw new Error(`unexpected error: ${longRes.code}`);
     expect(longRes.lines_returned).toBe(350);
     expect(longRes.truncated).toBe(false);
     expect(longRes.content).toContain("350|line-350");
 
-    const pastEof = readFile(ctx, { path: "a.txt", start_line: 99 });
+    const pastEof = readFiles(ctx, { files: [{ path: "a.txt", start_line: 99 }] }).results[0];
     expect(pastEof).toMatchObject({
       start_line: 99,
       end_line: 99,
@@ -247,7 +249,9 @@ describe("3. path traversal, symlink escape, read_file & list_dir", () => {
       content: "",
       truncated: false,
     });
-    expect(() => readFile(ctx, { path: "a.txt", start_line: 10, end_line: 5 })).toThrow(/INVALID_RANGE/);
+    expect(readFiles(ctx, { files: [{ path: "a.txt", start_line: 10, end_line: 5 }] }).results[0]).toMatchObject({
+      code: "INVALID_RANGE",
+    });
 
     const ld = listDir(ctx, {});
     expect(ld.root).toBe(".");
@@ -291,7 +295,7 @@ describe("4. redaction & marker write-back rejection", () => {
     expect(redactText("x=1\n")).toBe("x=1\n");
   });
 
-  it("read_file redacts start-of-line and multi-line secrets even when start_line skips the key line", () => {
+  it("read_files redacts start-of-line and multi-line secrets even when start_line skips the key line", () => {
     const f = path.join(ws, "cfg.yaml");
     fs.writeFileSync(
       f,
@@ -308,42 +312,49 @@ describe("4. redaction & marker write-back rejection", () => {
         "-----END PRIVATE KEY-----",
       ].join("\n") + "\n",
     );
-    const full = readFile(ctx, { path: "cfg.yaml" });
+    const [full, midYaml, midPem] = readFiles(ctx, {
+      files: [
+        { path: "cfg.yaml" },
+        { path: "cfg.yaml", start_line: 5, end_line: 7 },
+        { path: "cfg.yaml", start_line: 9, end_line: 10 },
+      ],
+    }).results;
+    if ("code" in full || "code" in midYaml || "code" in midPem) throw new Error("unexpected read error");
     expect(full.content).toContain("1|host: localhost");
     expect(full.content).toContain("2|api_key: [已打码]");
     expect(full.content).not.toContain("multiline-secret");
     expect(full.content).not.toContain("abc/def+ghi");
 
     // Requesting start_line in the middle of a YAML block scalar or PEM must still stay redacted
-    const midYaml = readFile(ctx, { path: "cfg.yaml", start_line: 5, end_line: 7 });
     expect(midYaml.content).not.toContain("multiline-secret");
     expect(midYaml.content).toContain("7|  user: app");
-    const midPem = readFile(ctx, { path: "cfg.yaml", start_line: 9, end_line: 10 });
     expect(midPem.content).not.toContain("abc/def+ghi");
   });
 
-  it("edit_file rejects [已打码], binary, resulting >5MiB, and handles long Chinese paths for backups", () => {
+  it("edit_files rejects [已打码], binary, resulting >5MiB, and handles long Chinese paths for backups", () => {
     const f = path.join(ws, "b.txt");
     fs.writeFileSync(f, "keep me\n");
-    expect(() => editFile(ctx, { path: "b.txt", old_text: "keep", new_text: "[已打码]" })).toThrow(/REDACTION_MARKER_REJECTED/);
-    expect(() => editFile(ctx, { path: "b.txt", old_text: "keep", new_text: "x".repeat(5 * 1024 * 1024 + 1) })).toThrow(/CONTENT_TOO_LARGE/);
-    expect(() => editFile(ctx, { path: "binary.bin", old_text: "a", new_text: "b" })).toThrow(/BINARY_FILE/);
+    expect(() => editFiles(ctx, { edits: [{ path: "b.txt", old_text: "keep", new_text: "[已打码]" }] })).toThrow(/REDACTION_MARKER_REJECTED/);
+    expect(() => editFiles(ctx, { edits: [{ path: "b.txt", old_text: "keep", new_text: "x".repeat(5 * 1024 * 1024 + 1) }] })).toThrow(/CONTENT_TOO_LARGE/);
+    expect(() => editFiles(ctx, { edits: [{ path: "binary.bin", old_text: "a", new_text: "b" }] })).toThrow(/BINARY_FILE/);
     // resulting-size expansion guard (small new_text repeated many times > 5MiB)
     const exp = path.join(ws, "expand.txt");
     fs.writeFileSync(exp, "a".repeat(60));
-    expect(() => editFile(ctx, { path: "expand.txt", old_text: "a", new_text: "x".repeat(100_000), expected_replacements: 60 }))
+    expect(() => editFiles(ctx, { edits: [{ path: "expand.txt", old_text: "a", new_text: "x".repeat(100_000), expected_replacements: 60 }] }))
       .toThrow(/CONTENT_TOO_LARGE/);
     expect(fs.readFileSync(f, "utf8")).toBe("keep me\n");
-    const ok = editFile(ctx, { path: "b.txt", old_text: "keep", new_text: "kept" });
-    expect(ok.replacements).toBe(1);
-    expect(fs.readFileSync(ok.backup_path, "utf8")).toBe("keep me\n");
-    expect(() => editFile(ctx, { path: "b.txt", old_text: "nomatch", new_text: "x" })).toThrow(/REPLACEMENT_COUNT_MISMATCH/);
+    const ok = editFiles(ctx, { edits: [{ path: "b.txt", old_text: "keep", new_text: "kept" }] });
+    if ("dry_run" in ok) throw new Error("expected write result");
+    expect(ok.results[0].replacements).toBe(1);
+    expect(fs.readFileSync(ok.results[0].backup_path, "utf8")).toBe("keep me\n");
+    expect(() => editFiles(ctx, { edits: [{ path: "b.txt", old_text: "nomatch", new_text: "x" }] })).toThrow(/REPLACEMENT_COUNT_MISMATCH/);
 
     // Long Chinese filename (>255 encoded bytes) must not fail with ENAMETOOLONG during backup
     const longZh = `docs/${"很长的中文路径名称测试".repeat(4)}.md`;
     createFile(ctx, { path: longZh, content: "hello\n" });
-    const zhEdit = editFile(ctx, { path: longZh, old_text: "hello", new_text: "world" });
-    expect(fs.existsSync(zhEdit.backup_path)).toBe(true);
+    const zhEdit = editFiles(ctx, { edits: [{ path: longZh, old_text: "hello", new_text: "world" }] });
+    if ("dry_run" in zhEdit) throw new Error("expected write result");
+    expect(fs.existsSync(zhEdit.results[0].backup_path)).toBe(true);
   });
 });
 
@@ -426,7 +437,7 @@ describe("4c. atomic batch edit_files (multi-file and same-file multi-hunk)", ()
     const filename = "match-lines.txt";
     const content = "first\r\nrepeat\r\nrepeat\r\nlast";
     createFile(ctx, { path: filename, content });
-    expect(() => editFile(ctx, { path: filename, old_text: "repeat", new_text: "changed" }))
+    expect(() => editFiles(ctx, { edits: [{ path: filename, old_text: "repeat", new_text: "changed" }] }))
       .toThrow(/found 2 matches, expected 1; matched lines: \[2, 3\]/);
     expect(() => editFiles(ctx, {
       edits: [
@@ -942,7 +953,7 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
 });
 
 describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
-  it("401 without token; full OAuth + initialize + tools/list + annotations + read_file", async () => {
+  it("401 without token; full OAuth + initialize + tools/list + annotations + read_files", async () => {
     const bridge = createBridge({ workspaceRoot: ws, publicBaseUrl: BASE, pathSecret: S, dataDir: path.join(tmp, "e2e"), backupDir: ctx.backupDir, jobTempRoot: path.join(tmp, "e2e-jobs"), jobHomeRoot: path.join(tmp, "e2e-homes"), port: 0 });
     await bridge.listen();
     const addr = bridge.server.address() as { port: number };
@@ -1022,8 +1033,8 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       const tools = listBody.result.tools as Array<{ name: string; description: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }; inputSchema: { properties?: Record<string, { description?: string }> } }>;
       const byName = new Map(tools.map((t) => [t.name, t]));
       const expectedTools = [
-        "list_projects", "list_dir", "read_file", "read_files", "job_log", "search_text",
-        "edit_file", "edit_files", "create_file", "delete_file",
+        "list_projects", "list_dir", "read_files", "job_log", "search_text",
+        "edit_files", "create_file", "delete_file",
         "git_read", "git_write", "git_push",
         "job_start", "job_status", "job_list", "job_stop",
       ];
@@ -1032,11 +1043,13 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       for (const [name, hint] of [
         ["list_projects", "include_worktrees"],
         ["list_projects", "cwd"],
-        ["read_file", "read_files"],
+        ["read_files", "OUTPUT_LIMIT"],
+        ["read_files", "[已打码]"],
         ["search_text", ".gitignore"],
         ["search_text", "glob"],
-        ["edit_file", "dry_run"],
+        ["edit_files", "dry_run"],
         ["edit_files", "edit_results"],
+        ["create_file", "edit_files"],
         ["delete_file", "expected_sha256"],
         ["git_push", "job_status"],
         ["job_start", "--repo"],
@@ -1046,11 +1059,14 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       ]) {
         expect(byName.get(name)?.description, name).toContain(hint);
       }
+      for (const t of tools) {
+        expect(t.description, t.name).not.toMatch(/\b(read_file|edit_file)\b/);
+      }
       // verify annotations match read-only vs reversible vs destructive gates
-      for (const ro of ["list_projects", "list_dir", "read_file", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
+      for (const ro of ["list_projects", "list_dir", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
         expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
       }
-      for (const rw of ["edit_file", "edit_files", "create_file", "git_push"]) {
+      for (const rw of ["edit_files", "create_file", "git_push"]) {
         expect(byName.get(rw)?.annotations, rw).toMatchObject({ readOnlyHint: false, destructiveHint: false });
       }
       expect(byName.get("delete_file")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
@@ -1064,10 +1080,20 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         }
       }
 
-      const readRes = await parse(await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_file", arguments: { path: "a.txt", project: "default" } } }, sid));
+      const readRes = await parse(await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_files", arguments: { files: [{ path: "a.txt" }], project: "default" } } }, sid));
       const rawText = readRes.result.content[0].text as string;
       expect(rawText.includes("\n")).toBe(false); // compact JSON
-      expect(JSON.parse(rawText).content).toBe("1|hello\n2|world");
+      expect(JSON.parse(rawText).results[0].content).toBe("1|hello\n2|world");
+
+      // removed single-file tools must be rejected as not found at the MCP boundary
+      for (const [idx, [removed, args]] of ([
+        ["read_file", { path: "a.txt", project: "default" }],
+        ["edit_file", { path: "a.txt", old_text: "hello", new_text: "hi", project: "default" }],
+      ] as const).entries()) {
+        const res = await parse(await rpc({ jsonrpc: "2.0", id: 30 + idx, method: "tools/call", params: { name: removed, arguments: args } }, sid));
+        expect(res.result?.isError, removed).toBe(true);
+        expect(res.result?.content?.[0]?.text, removed).toContain(`Tool ${removed} not found`);
+      }
 
       // audit log: DCR client_name, rpc methods, tool + project of tools/call;
       // JSON-RPC batch array must also be audited per-message (no audit-free channel)
@@ -1076,7 +1102,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       await new Promise<void>((r) => setTimeout(r, 50)); // appendFile is async
       const audit = fs.readFileSync(path.join(tmp, "e2e", "audit.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       expect(audit.some((l) => l.client === "Gemini" && l.method === "initialize")).toBe(true);
-      expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_file" && l.project === "default")).toBe(true);
+      expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_files" && l.project === "default")).toBe(true);
       expect(audit.some((l) => l.method === "tools/call" && l.tool === "list_projects")).toBe(true);
 
       const nosid = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/list" });
@@ -1142,13 +1168,13 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
         { name: "proj2", is_default: false },
       ]);
 
-      const d = await call(3, "read_file", { path: "a.txt", project: "default" });
-      expect(JSON.parse(d.content[0].text).content).toBe("1|hello\n2|world");
+      const d = await call(3, "read_files", { files: [{ path: "a.txt" }], project: "default" });
+      expect(JSON.parse(d.content[0].text).results[0].content).toBe("1|hello\n2|world");
 
-      const r2 = await call(4, "read_file", { path: "other.txt", project: "proj2" });
-      expect(JSON.parse(r2.content[0].text).content).toBe("1|second workspace");
+      const r2 = await call(4, "read_files", { files: [{ path: "other.txt" }], project: "proj2" });
+      expect(JSON.parse(r2.content[0].text).results[0].content).toBe("1|second workspace");
 
-      const bad = await call(5, "read_file", { path: "other.txt", project: "nope" });
+      const bad = await call(5, "read_files", { files: [{ path: "other.txt" }], project: "nope" });
       expect(bad.isError).toBe(true);
       expect(JSON.parse(bad.content[0].text).code).toBe("PROJECT_NOT_FOUND");
 
@@ -1169,10 +1195,10 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
       const jl = JSON.parse((await call(8, "job_list", {})).content[0].text) as { jobs: Array<{ job_id: string }> };
       expect(jl.jobs.some((j) => j.job_id === js.job_id)).toBe(true);
 
-      const secret = await call(9, "read_file", { path: ".env", project: "proj2" });
-      expect(JSON.parse(secret.content[0].text).code).toBe("PATH_FORBIDDEN");
-      const sym = await call(10, "read_file", { path: "link2.txt", project: "proj2" });
-      expect(JSON.parse(sym.content[0].text).code).toBe("PATH_OUTSIDE_WORKSPACE");
+      const secret = await call(9, "read_files", { files: [{ path: ".env" }], project: "proj2" });
+      expect(JSON.parse(secret.content[0].text).results[0].code).toBe("PATH_FORBIDDEN");
+      const sym = await call(10, "read_files", { files: [{ path: "link2.txt" }], project: "proj2" });
+      expect(JSON.parse(sym.content[0].text).results[0].code).toBe("PATH_OUTSIDE_WORKSPACE");
 
       // list_dir with omitted path defaults to "."
       const ld = await call(11, "list_dir", { project: "proj2" });
@@ -1188,7 +1214,7 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
       expect(gpBlocked.isError).toBe(true);
       expect(JSON.parse(gpBlocked.content[0].text).code).toBe("GIT_BLOCKED");
 
-      const emptyProj = await call(15, "read_file", { path: "other.txt", project: "" });
+      const emptyProj = await call(15, "read_files", { files: [{ path: "other.txt" }], project: "" });
       expect(JSON.parse(emptyProj.content[0].text).code).toBe("PROJECT_NOT_FOUND");
 
       // clientLabel fallback: every audit line uses clientId.slice(0, 8) when no client_name
@@ -1196,7 +1222,7 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
       const audit = fs.readFileSync(path.join(tmp, "e2e-mp", "audit.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       expect(audit.length).toBeGreaterThan(0);
       for (const line of audit) expect(line.client).toBe(reg.client_id.slice(0, 8));
-      expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_file" && l.project === "proj2")).toBe(true);
+      expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_files" && l.project === "proj2")).toBe(true);
     } finally {
       await bridge.close();
     }

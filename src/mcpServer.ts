@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { createFile, deleteFile, editFile, editFiles, listDir, readFile, readFiles, searchText, type FsContext } from "./tools/fsTools.js";
+import { createFile, deleteFile, editFiles, listDir, readFiles, searchText, type FsContext } from "./tools/fsTools.js";
 import { DEFAULT_PUSH_PREFIXES, gitRead, gitWrite, listWorktrees, validatePushPrefixes } from "./tools/gitTools.js";
 import { JobManager } from "./jobs/jobManager.js";
 import { BridgeError, resolveSafe } from "./security/pathGuard.js";
@@ -70,7 +70,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   // MCP annotations: unset hints default to destructiveHint:true, which makes hosts like
   // Gemini re-confirm every call even after "always allow".
   const RO = { readOnlyHint: true, destructiveHint: false } as const;
-  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_* backs up first; create_file refuses existing paths; git_push is prefix-whitelisted & non-force
+  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_files backs up first; create_file refuses existing paths; git_push is prefix-whitelisted & non-force
   // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —
   // per-call consent there is the intended gate for arbitrary execution and git writes.
 
@@ -113,30 +113,20 @@ export function createMcpServer(deps: McpDeps): McpServer {
     },
   }, (a) => wrap(() => listDir(fsCtxFor(a), a)));
 
-  server.registerTool("read_file", {
-    annotations: RO,
-    description:
-      "Read up to 500 lines of one UTF-8 file (default 1..500). Prefer read_files for multiple files or ranges. " +
-      'Returns content prefixed with 1-based line numbers as "<line>|<text>" (strip the "<line>|" prefix when copying into edit_file/edit_files). ' +
-      "Secrets are redacted to [已打码]; .env/.ssh/*.pem/*.key and binary files are refused. Max file size 5MiB.",
-    inputSchema: {
-      ...fileParams,
-      path: z.string().describe("Path relative to cwd, e.g. 'src/index.ts'. Do not repeat the worktree prefix."),
-      start_line: z.number().int().min(1).optional().describe("1-based inclusive start line (default 1)."),
-      end_line: z.number().int().min(1).optional().describe("1-based inclusive end line (default start_line + 499; capped at 500 lines per call)."),
-    },
-  }, (a) => wrap(() => readFile(fsCtxFor(a), a)));
-
   server.registerTool("read_files", {
     annotations: RO,
-    description: "Read 1..20 files or ranges under one cwd with read_file numbering and redaction. Check each result in request order. On OUTPUT_LIMIT (256KiB shared budget), retry that item with fewer lines or use read_file.",
+    description:
+      "Read 1..20 UTF-8 files or line ranges under one cwd (default 1..500, capped at 500 lines per item; max 5MiB per file). " +
+      'Returns results in request order with 1-based "<line>|<text>" prefixes (strip "<line>|" before copying into edit_files). ' +
+      "Secrets are redacted to [已打码]; .env/.ssh/*.pem/*.key and binary files are refused per item. " +
+      "On OUTPUT_LIMIT (256KiB shared budget), retry that item with fewer lines or in a smaller batch.",
     inputSchema: {
       ...fileParams,
       files: z.array(z.object({
         path: z.string().min(1).max(1024),
         start_line: z.number().int().positive().optional(),
         end_line: z.number().int().positive().optional(),
-      })).min(1).max(20).describe("Files relative to cwd, with optional inclusive line ranges (up to 500 lines each)."),
+      })).min(1).max(20).describe("One or more files relative to cwd (pass a 1-item array for a single file), with optional 1-based inclusive line ranges (up to 500 lines each)."),
     },
   }, (a) => wrap(() => readFiles(fsCtxFor(a), a)));
 
@@ -163,30 +153,13 @@ export function createMcpServer(deps: McpDeps): McpServer {
     end_line: z.number().int().positive().optional().describe("Last line in the exact-match range, inclusive (default end of file)."),
   };
 
-  server.registerTool("edit_file", {
-    annotations: REVERSIBLE_WRITE,
-    description:
-      "Replace exact text in a single existing workspace file. Backs up the original before writing. " +
-      'Do NOT include "<line>|" prefixes from read_file in old_text/new_text. Rejects text containing [已打码]. Max 5MiB. ' +
-      "Use start_line or end_line to disambiguate matches. Returns before/after line ranges in changes. Use dry_run to preview without writing or backing up.",
-    inputSchema: {
-      ...fileParams,
-      path: z.string().describe("Cwd-relative path to an existing file."),
-      old_text: z.string().describe("Exact text to match (must not be empty; must not include read_file line-number prefixes)."),
-      new_text: z.string().describe("Replacement text (must not contain [已打码])."),
-      dry_run: z.boolean().optional().describe("Validate and preview replacement line ranges and redacted snippets without writing or creating a backup (default false)."),
-      ...editRange,
-      expected_replacements: z.number().int().min(1).optional().describe("Expected number of exact matches in the selected range (default 1)."),
-    },
-  }, (a) => wrap(() => editFile(fsCtxFor(a), a)));
-
   server.registerTool("edit_files", {
     annotations: REVERSIBLE_WRITE,
     description:
       "Apply 1..20 ordered edits to existing files. Each old_text must match exactly once unless expected_replacements is set. Same-file edits see preceding changes. " +
       "Returns before/after line ranges in edit_results in request order. Set dry_run to preview the entire batch without writes or backups. " +
       "Validates all edits before writing, backs up each file once and attempts to restore earlier writes on failure. " +
-      'Do NOT include "<line>|" prefixes from read_file in old_text/new_text. Rejects text containing [已打码]. Max 5MiB total.',
+      'Do NOT include "<line>|" prefixes from read_files in old_text/new_text. Rejects text containing [已打码]. Max 5MiB total.',
     inputSchema: {
       ...fileParams,
       dry_run: z.boolean().optional().describe("Validate the entire batch in order without writing or creating backups (default false)."),
@@ -203,7 +176,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("create_file", {
     annotations: REVERSIBLE_WRITE,
     description:
-      "Create a brand-new workspace file (create-only: fails with FILE_EXISTS if the path already exists; use edit_file/edit_files to modify existing files). " +
+      "Create a brand-new workspace file (create-only: fails with FILE_EXISTS if the path already exists; use edit_files to modify existing files). " +
       "Missing parent directories are created automatically. Rejects content containing [已打码]. Max 5MiB.",
     inputSchema: {
       ...fileParams,

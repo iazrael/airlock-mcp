@@ -42,7 +42,7 @@ it("keeps expressions searchable and credentials masked in source and patches", 
   ];
   fs.writeFileSync(path.join(root, "code.ts"), [...lines, '  password: "private-value"', 'password: >', '  private-value', 'password: "private-value"', 'const apiKey = "private-value"'].join("\n"));
   git("add", "-N", "code.ts");
-  for (const text of [(await call("read_file", { path: "code.ts" })).content, (await gitRead(root, { action: "diff" })).stdout]) {
+  for (const text of [(await call("read_files", { files: [{ path: "code.ts" }] })).results[0].content, (await gitRead(root, { action: "diff" })).stdout]) {
     for (const line of lines) expect(text).toContain(line);
     expect(text).not.toContain("private-value");
   }
@@ -54,7 +54,7 @@ it("keeps package metadata and dependency versions visible while redacting crede
   const manifest = ['{', `  "keywords": ["agent", "${token}"],`, '  "dependencies": {',
     '    "jsonwebtoken": "^9.0.0"', '  },', '  "apiKey": "private-value"', '}'].join("\n");
   fs.writeFileSync(path.join(root, "package.json"), manifest);
-  const { content } = await call("read_file", { path: "package.json" });
+  const { content } = (await call("read_files", { files: [{ path: "package.json" }] })).results[0];
   expect(content).toContain('"keywords": ["agent", "[已打码]"]');
   expect(content).not.toContain(token);
   expect(content).toContain('"jsonwebtoken": "^9.0.0"');
@@ -114,7 +114,7 @@ it("keeps strict config redaction and limits large batches", async () => {
   const batch = await call("read_files", { files: [{ path: "huge.txt" }, { path: "strict.yaml" }] });
   expect(batch.results[0].code).toBe("OUTPUT_LIMIT");
   expect(batch.results[1].content).toContain("[已打码]");
-  expect((await call("read_file", { cwd: "missing", path: "strict.yaml" })).code).toBe("NOT_A_DIR");
+  expect((await call("read_files", { cwd: "missing", files: [{ path: "strict.yaml" }] })).code).toBe("NOT_A_DIR");
 });
 
 it("continues across overlapping log context without duplicates", async () => {
@@ -139,11 +139,12 @@ it("edits only the selected directory and refuses sibling writes", async () => {
   fs.mkdirSync(path.join(root, cwd));
   fs.writeFileSync(path.join(root, "index.ts"), "main");
   await call("create_file", { cwd, path: "index.ts", content: "one" });
-  await call("edit_file", { cwd, path: "index.ts", old_text: "one", new_text: "two" });
+  expect((await call("create_file", { cwd, path: "index.ts", content: "dup" })).message).toContain("edit_files");
+  await call("edit_files", { cwd, edits: [{ path: "index.ts", old_text: "one", new_text: "two" }] });
   await call("edit_files", { cwd, edits: [{ path: "index.ts", old_text: "two", new_text: "three" }] });
   expect((await call("list_dir", { cwd })).entries[0].path).toBe("index.ts");
-  expect((await call("read_file", { cwd, path: "index.ts" })).content).toBe("1|three");
-  expect((await call("edit_file", { cwd, path: "../index.ts", old_text: "main", new_text: "wrong" })).code).toBe("PATH_OUTSIDE_WORKSPACE");
+  expect((await call("read_files", { cwd, files: [{ path: "index.ts" }] })).results[0].content).toBe("1|three");
+  expect((await call("edit_files", { cwd, edits: [{ path: "../index.ts", old_text: "main", new_text: "wrong" }] })).code).toBe("PATH_OUTSIDE_WORKSPACE");
   expect(fs.readFileSync(path.join(root, "index.ts"), "utf8")).toBe("main");
 });
 
@@ -154,7 +155,7 @@ it("anchors ordered edits to inclusive line ranges", async () => {
     { path: "range.txt", old_text: "repeat", new_text: "changed", start_line: 3, end_line: 3 },
   ] });
   expect(result.applied_edits).toBe(2);
-  const outside = await call("edit_file", { path: "range.txt", old_text: "changed\r\nlast", new_text: "oops", end_line: 3 });
+  const outside = await call("edit_files", { edits: [{ path: "range.txt", old_text: "changed\r\nlast", new_text: "oops", end_line: 3 }] });
   expect(outside.code).toBe("REPLACEMENT_COUNT_MISMATCH");
   expect(fs.readFileSync(path.join(root, "range.txt"), "utf8")).toBe("a\r\nb\r\nchanged\r\nlast");
 });
@@ -238,27 +239,35 @@ it("previews a single edit with before and after line ranges, then reports the s
   const file = path.join(root, "preview-single.txt");
   const original = "head\r\nitem\r\nitem\r\ntail";
   fs.writeFileSync(file, original);
-  const args = {
+  const edit = {
     path: "preview-single.txt", old_text: "item\r\n", new_text: "first\r\nsecond\r\n",
     expected_replacements: 2, start_line: 2, end_line: 3,
   };
   const backupsBefore = fs.readdirSync(path.join(root, "backup"));
-  const preview = await call("edit_file", { ...args, dry_run: true });
+  const preview = await call("edit_files", { edits: [edit], dry_run: true });
   const changes = [
     { before: { start_line: 2, end_line: 2 }, after: { start_line: 2, end_line: 3 } },
     { before: { start_line: 3, end_line: 3 }, after: { start_line: 4, end_line: 5 } },
   ];
   expect(preview).toMatchObject({
-    dry_run: true, replacements: 2, changes,
-    preview: { old_text: args.old_text, new_text: args.new_text, truncated: false },
+    dry_run: true, applied_edits: 0, files_modified: 0, planned_edits: 1, files_to_modify: 1,
+    results: [{ path: "preview-single.txt", replacements: 2 }],
+    edit_results: [{
+      replacements: 2, changes,
+      preview: { old_text: edit.old_text, new_text: edit.new_text, truncated: false },
+    }],
   });
-  expect(preview.backup_path).toBeUndefined();
+  expect(preview.results[0].backup_path).toBeUndefined();
   expect(fs.readFileSync(file, "utf8")).toBe(original);
   expect(fs.readdirSync(path.join(root, "backup"))).toEqual(backupsBefore);
 
-  const applied = await call("edit_file", args);
-  expect(applied).toMatchObject({ replacements: 2, changes });
-  expect(fs.existsSync(applied.backup_path)).toBe(true);
+  const applied = await call("edit_files", { edits: [edit] });
+  expect(applied).toMatchObject({
+    applied_edits: 1, files_modified: 1,
+    results: [{ path: "preview-single.txt", replacements: 2 }],
+    edit_results: [{ replacements: 2, changes }],
+  });
+  expect(fs.existsSync(applied.results[0].backup_path)).toBe(true);
   expect(fs.readFileSync(file, "utf8")).toBe("head\r\nfirst\r\nsecond\r\nfirst\r\nsecond\r\ntail");
 });
 
@@ -301,13 +310,16 @@ it("bounds reported ranges and masks credential literals in preview snippets", a
   const file = path.join(root, "preview-many.txt");
   const original = "item\n".repeat(25);
   fs.writeFileSync(file, original);
-  const preview = await call("edit_file", {
-    path: "preview-many.txt", old_text: "item", new_text: "PASSWORD=example-credential",
-    dry_run: true, expected_replacements: 25,
+  const preview = await call("edit_files", {
+    edits: [{
+      path: "preview-many.txt", old_text: "item", new_text: "PASSWORD=example-credential",
+      expected_replacements: 25,
+    }],
+    dry_run: true,
   });
-  expect(preview.replacements).toBe(25);
-  expect(preview.changes).toHaveLength(20);
-  expect(preview.changes_truncated).toBe(true);
-  expect(preview.preview.new_text).toBe("PASSWORD=[已打码]");
+  expect(preview.edit_results[0].replacements).toBe(25);
+  expect(preview.edit_results[0].changes).toHaveLength(20);
+  expect(preview.edit_results[0].changes_truncated).toBe(true);
+  expect(preview.edit_results[0].preview.new_text).toBe("PASSWORD=[已打码]");
   expect(fs.readFileSync(file, "utf8")).toBe(original);
 });

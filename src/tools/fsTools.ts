@@ -106,7 +106,7 @@ export function listDir(ctx: FsContext, input: { path?: string; max_depth?: numb
   return { root: path.relative(realRoot, start.real) || ".", entries, truncated };
 }
 
-export function readFile(ctx: FsContext, input: { path: string; start_line?: number; end_line?: number }) {
+function readFile(ctx: FsContext, input: { path: string; start_line?: number; end_line?: number }) {
   const p = resolveSafe(ctx.root, input.path);
   const stat = statExisting(p.real, p.rel);
   if (!stat.isFile()) throw new BridgeError("NOT_A_FILE", "not a regular file");
@@ -450,39 +450,9 @@ function replaceExactText(content: string, edit: TextEdit, label = "") {
   };
 }
 
-export function editFile(
-  ctx: FsContext,
-  input: TextEdit & { dry_run?: boolean },
-) {
-  if (input.new_text.includes(REDACTION_MARKER) || input.old_text.includes(REDACTION_MARKER)) {
-    throw new BridgeError("REDACTION_MARKER_REJECTED", `text contains ${REDACTION_MARKER}; re-read the real value locally`);
-  }
-  if (Buffer.byteLength(input.new_text, "utf8") > MAX_WRITE_BYTES) {
-    throw new BridgeError("CONTENT_TOO_LARGE", "new_text exceeds 5MiB write limit");
-  }
-  const p = resolveSafe(ctx.root, input.path, { write: true });
-  if (input.old_text === "") throw new BridgeError("EMPTY_OLD_TEXT", "old_text must not be empty");
-  const original = readEditableText(p.real, p.rel);
-  const { updated, count, changes, changes_truncated } = replaceExactText(original, input);
-  if (Buffer.byteLength(updated, "utf8") > MAX_WRITE_BYTES) {
-    throw new BridgeError("CONTENT_TOO_LARGE", "resulting file exceeds 5MiB write limit");
-  }
-
-  const result = { path: p.rel, replacements: count, changes, changes_truncated };
-  if (input.dry_run) return { ...result, dry_run: true, preview: previewEditText(input) };
-
-  const backupDir = ctx.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  const backup_path = makeBackupPath(backupDir, p.rel);
-  fs.copyFileSync(p.real, backup_path);
-
-  writeAtomic(p.real, updated);
-  return { ...result, backup_path };
-}
-
-/** Batch version of editFile: supports multiple edits across different files or multiple
- *  sequential edits within the same file. Validates every edit in memory first, backs up
- *  each unique file once, then applies all writes — any write-phase failure rolls back. */
+/** Supports multiple edits across different files or multiple sequential edits within the
+ *  same file. Validates every edit in memory first, backs up each unique file once, then
+ *  applies all writes — any write-phase failure rolls back. */
 export function editFiles(
   ctx: FsContext,
   input: { edits: TextEdit[]; dry_run?: boolean },
@@ -588,7 +558,7 @@ export function createFile(ctx: FsContext, input: { path: string; content: strin
   const p = resolveSafe(ctx.root, input.path, { write: true });
   // lstat 不跟随软链：悬空软链（目标不存在的 link）也会被拒，防止写穿到链接目标
   if (fs.lstatSync(p.real, { throwIfNoEntry: false }) !== undefined) {
-    throw new BridgeError("FILE_EXISTS", "target already exists; use edit_file to modify existing files");
+    throw new BridgeError("FILE_EXISTS", "target already exists; use edit_files to modify existing files");
   }
   fs.mkdirSync(path.dirname(p.real), { recursive: true });
   // flag "wx" = O_CREAT|O_EXCL：原子 create-only，末段是软链时同样 EEXIST

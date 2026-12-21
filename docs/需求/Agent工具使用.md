@@ -1,5 +1,5 @@
 # Agent 工具使用
-> 基准：db5b8cd / 2026-12-21
+> 基准：360286e / 2026-12-21
 
 ## 在指定工作树修改文件
 
@@ -17,16 +17,16 @@
 {"project":"cloudcli","cwd":".worktrees/bot-memory","files":[{"path":"src/schema.ts","start_line":20,"end_line":80},{"path":"src/bots.db.ts"}]}
 ```
 
-精确匹配数不符时，`edit_file` 和 `edit_files` 返回命中的起始行号。行号从 1 开始，同一行有多个匹配时可以重复。最多显示前 20 处。批量编辑按前序编辑后的内容计算行号，预检失败时整批不写入。可传 `start_line` 或 `end_line` 限制匹配范围，首尾都算在范围内。
+精确匹配数不符时，`edit_files` 返回命中的起始行号。行号从 1 开始，同一行有多个匹配时可以重复。最多显示前 20 处。批量编辑按前序编辑后的内容计算行号，预检失败时整批不写入。可传 `start_line` 或 `end_line` 限制匹配范围，首尾都算在范围内。
 
 ## 预览修改及定位结果
 
-给 `edit_file` 或 `edit_files` 传顶层的 `dry_run: true`。工具会按正常顺序执行预检，返回替换数、前后行范围和打码后的替换片段，文件和备份都不会写入。预览通过后，可用同一请求去掉 `dry_run` 再执行。正式执行会重新预检。
+给 `edit_files` 传顶层的 `dry_run: true`。工具会按正常顺序执行预检，返回替换数、前后行范围和打码后的替换片段，文件和备份都不会写入。预览通过后，可用同一请求去掉 `dry_run` 再执行。正式执行会重新预检。
 
-单文件从 `changes` 取行范围。批量从 `edit_results` 按请求顺序取每一步的 `changes`。同一文件的每一步按该步前后的内容计算，后来步骤可能继续改变行号。行号从 1 开始，包含首尾。删除的 `after` 指向删除位置。每步最多报告 20 处，超出时 `changes_truncated` 为真。预览中的替换前后片段各最多 512 字符。
+从 `edit_results` 按请求顺序取每一步的 `changes`。同一文件的每一步按该步前后的内容计算，后来步骤可能继续改变行号。行号从 1 开始，包含首尾。删除的 `after` 指向删除位置。每步最多报告 20 处，超出时 `changes_truncated` 为真。预览中的替换前后片段各最多 512 字符。
 
 ```json
-{"project":"cloudcli","cwd":".worktrees/bot-memory","path":"src/schema.ts","old_text":"limit = 10","new_text":"limit = 20","start_line":20,"end_line":80,"dry_run":true}
+{"project":"cloudcli","cwd":".worktrees/bot-memory","dry_run":true,"edits":[{"path":"src/schema.ts","old_text":"limit = 10","new_text":"limit = 20","start_line":20,"end_line":80}]}
 ```
 
 ## 找到长日志中间的错误
