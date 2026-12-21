@@ -1,8 +1,22 @@
+<p align="center">
+  <img src="assets/icon-128.png" width="96" alt="Airlock 图标" />
+</p>
+
 # airlock-mcp
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
 > 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 35 条 Vitest 安全与端到端验收用例。
+
+## 使用效果
+
+桥只跑在你本机，`gemini.google.com` 网页端挂上 `@Airlock` 自定义连接器后，云端 Agent 就能按你逐项授权的范围直接操作本机工作区——只读 7 个、写入/删除 7 个共 14 个工具，每个工具一个独立开关，不想给的当场关掉；同一个 URL 也能粘进 ChatGPT、claude.ai 等支持远程 MCP 的客户端：
+
+<p align="center">
+  <img src="assets/gemini_connector_permissions.png" width="400" alt="Gemini 网页端 Airlock 连接器权限面板：只读与写入/删除各 7 个工具逐项授权" />
+  <img src="assets/gemini_tools_overview.png" width="400" alt="Gemini 对话中列出 Airlock 的 14 个工具及各自适用场景" />
+</p>
+
 
 ## 核心能力
 
@@ -71,6 +85,22 @@ nohup node dist/index.js >> bridge.log 2>&1 </dev/null &
 ```text
 https://<your-domain>/<MCP_PATH_SECRET>/mcp
 ```
+
+桥启动后也可以直接 `npm run makelink` 一键生成并复制该链接（见第 5 步）。
+
+### 5. 一键生成接入链接（`npm run makelink`）
+
+```bash
+npm run makelink
+```
+
+读取 `.env` 现场拼出接入链接并把**外网 MCP URL** 复制到剪贴板，去 Gemini、ChatGPT 的连接器设置里直接粘贴即可；同时打印各客户端的一键接入片段——Gemini 网页端 / ChatGPT / claude.ai 粘贴指引、Claude Code / Codex CLI 命令、Cursor / VS Code 一键安装 deep link、`code --add-mcp` 以及 ZCode 的 `mcp.servers` JSON，跑一次，哪家的 MCP 配置都能直接抄。
+
+- **公网 URL**（`https://<your-domain>/<MCP_PATH_SECRET>/mcp`）：给 Gemini 网页端、claude.ai 等云端客户端；
+- **本机 URL**（`http://127.0.0.1:<PORT>/<MCP_PATH_SECRET>/mcp`）：同机客户端（Cursor、VS Code、Claude Desktop）直连，免公网隧道；
+- 首次连接时各客户端都会走一遍 OAuth 2.1 授权弹窗，授权一次即可。
+
+> ⚠ 链接内嵌 32+ 位路径密钥，等同密码：只发给自己登录的设备与客户端，不要贴到公开渠道（README / issue / 截图）。
 
 ## 文档
 
