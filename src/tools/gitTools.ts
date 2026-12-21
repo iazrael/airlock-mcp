@@ -38,11 +38,12 @@ export function validatePushBranch(branch: string, pushPrefixes: string[] = DEFA
 }
 
 export type GitReadAction = "status" | "diff" | "log" | "show" | "worktree_list" | "remote_head";
-export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commit";
+export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commit" | "fetch";
 
 export interface GitPushInput {
   branch: string;
   cwd?: string;
+  force_with_lease?: string;
   set_upstream?: boolean;
   timeout_seconds?: number;
 }
@@ -63,6 +64,7 @@ export interface GitWriteInput {
   cwd: string;
   branch?: string;
   paths?: string[];
+  update_tracked?: boolean;
   message?: string;
   ref?: string;
 }
@@ -281,7 +283,7 @@ function resolveTargetPaths(
 }
 
 const READ_ACTIONS = new Set<string>(["status", "diff", "log", "show", "worktree_list", "remote_head"]);
-const WRITE_ACTIONS = new Set<string>(["worktree_add", "worktree_remove", "add", "commit"]);
+const WRITE_ACTIONS = new Set<string>(["worktree_add", "worktree_remove", "add", "commit", "fetch"]);
 
 export async function gitRead(root: string, input: GitReadInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
@@ -361,9 +363,9 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
   }
 }
 
-export async function gitWrite(root: string, input: GitWriteInput) {
+export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
-  guardWord(action, "action");
+  if (input.update_tracked && action !== "add") throw new BridgeError("GIT_BLOCKED", "update_tracked requires add");
   if (!WRITE_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `write action "${action}" is not supported`);
   if (!input.cwd) throw new BridgeError("PATH_INVALID", 'cwd is required for git_write (pass "." for the workspace root or a worktree path like ".worktrees/feat")');
   if (input.ref !== undefined) guardWord(input.ref, "ref");
@@ -371,6 +373,20 @@ export async function gitWrite(root: string, input: GitWriteInput) {
   const realRoot = fs.realpathSync.native(root);
 
   switch (input.action) {
+    case "fetch": {
+      const dir = resolveExistingDir(realRoot, input.cwd, true);
+      const branch = input.branch;
+      if (!branch || input.ref || input.paths) throw new BridgeError("GIT_BLOCKED", "fetch requires one branch");
+      if (branch !== "main" && branch !== "master") validatePushBranch(branch, pushPrefixes);
+      try {
+        return await git(dir, ["fetch", "--quiet", "--no-tags", "--no-prune", "--no-recurse-submodules",
+          "--no-write-fetch-head", "--refmap=", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`],
+          { GIT_ALLOW_PROTOCOL: "file:https:ssh", GIT_CEILING_DIRECTORIES: path.dirname(realRoot) }, 30_000);
+      } catch (e) {
+        if (e instanceof BridgeError && e.code === "GIT_FAILED") throw new BridgeError(e.code, "could not fetch branch from origin");
+        throw e;
+      }
+    }
     case "worktree_add": {
       const p = resolveSafe(root, input.cwd, { write: true });
       if (p.real === realRoot) throw new BridgeError("PATH_INVALID", "worktree path must be a subdirectory inside workspace");
@@ -391,6 +407,16 @@ export async function gitWrite(root: string, input: GitWriteInput) {
     }
     case "add": {
       const dir = resolveExistingDir(root, input.cwd, true);
+      if (input.update_tracked) {
+        if (input.paths !== undefined) throw new BridgeError("GIT_BLOCKED", "choose paths or update_tracked");
+        const env = { GIT_CEILING_DIRECTORIES: path.dirname(realRoot), GIT_LITERAL_PATHSPECS: "1" };
+        const { stdout } = await run("git", ["-c", "core.hooksPath=/dev/null", "ls-files", "-m", "-z", "--", "."],
+          { cwd: dir, env: cleanGitEnv(env), maxBuffer: MAX_GIT_BUFFER_BYTES });
+        const paths = stdout.split("\0").filter(Boolean);
+        for (const file of paths) resolveSafe(dir, file, { write: true });
+        if (!paths.length) return formatGitOutput("", "");
+        return git(dir, ["add", "-u", "--", ...paths], env);
+      }
       const rels = resolveTargetPaths(dir, input.paths, { write: true, allowRootDot: false });
       if (rels.length === 0) throw new BridgeError("GIT_BLOCKED", "paths required for add");
       return git(dir, ["add", "--", ...rels]);
@@ -423,7 +449,11 @@ export function prepareGitPush(
   const extraEnv: Record<string, string> = ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
   const timeoutS = Math.min(Math.max(input.timeout_seconds ?? DEFAULT_PUSH_TIMEOUT_S, 1), MAX_PUSH_TIMEOUT_S);
   const refspec = `refs/heads/${input.branch}:refs/heads/${input.branch}`;
-  const args = ["push", ...(input.set_upstream ? ["-u"] : []), "origin", refspec];
+  const lease = input.force_with_lease;
+  if (lease !== undefined && (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(lease) || /^0+$/.test(lease))) {
+    throw new BridgeError("GIT_BLOCKED", "force_with_lease requires the expected full remote SHA");
+  }
+  const args = ["push", ...(lease ? [`--force-with-lease=refs/heads/${input.branch}:${lease}`] : []), ...(input.set_upstream ? ["-u"] : []), "origin", refspec];
   return { cwd: dir, root: realRoot, args, extraEnv, timeoutS };
 }
 

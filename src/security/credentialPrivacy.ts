@@ -1,3 +1,5 @@
+import { isSecretPath } from "./pathGuard.js";
+
 export const REDACTION_MARKER = "[已打码]";
 
 const KEYWORDS = "KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|CREDENTIAL|密码|密钥|令牌";
@@ -66,16 +68,37 @@ export class StreamRedactor {
     return rest.length ? this.line(rest) : "";
   }
 
+  private patchHeader = false;
+  private oldFile?: string;
+  private protectedPatch = false;
+
   private line(raw: string): string {
     if (this.mode === "patch") {
-      if (raw.startsWith("diff --git ")) this.fileMode = "strict";
-      if (raw.startsWith("+++ b/")) this.fileMode = modeForFile(raw.slice(6).trimEnd());
+      if (raw.startsWith("diff --git ")) {
+        this.fileMode = "strict";
+        this.patchHeader = true;
+        this.oldFile = undefined;
+        this.protectedPatch = false;
+        this.inPem = this.pendingValue = false;
+        this.block = null;
+      }
+      if (this.patchHeader && raw.startsWith("--- ")) this.oldFile = raw.slice(4).replace(/\t$/, "").replace(/^"(.*)"$/, "$1");
+      if (this.patchHeader && this.oldFile && raw.startsWith("+++ ")) {
+        const file = raw.slice(4).replace(/\t$/, "").replace(/^"(.*)"$/, "$1");
+        this.fileMode = modeForFile(file === "/dev/null" ? this.oldFile : file);
+        if (this.oldFile !== "/dev/null" && modeForFile(this.oldFile) !== this.fileMode) this.fileMode = "strict";
+        this.protectedPatch = isSecretPath(file) || isSecretPath(this.oldFile);
+        this.patchHeader = false;
+      } else if (this.protectedPatch && /^[+ -]/.test(raw)) {
+        return raw[0] + REDACTION_MARKER;
+      }
       if (/^[+ -]/.test(raw)) return raw[0] + this.redactLine(raw.slice(1));
     }
     return this.redactLine(raw);
   }
 
   private redactLine(raw: string): string {
+    if (this.fileMode === "source") return raw;
     const cr = raw.endsWith("\r") ? "\r" : "";
     const line = cr ? raw.slice(0, -1) : raw;
 
@@ -101,26 +124,6 @@ export class StreamRedactor {
     }
 
     const m = KEY_LINE.exec(line);
-    if (this.fileMode === "source") {
-      if (m && !/["'`]/.test(line) && (
-        /\)\s*=>/.test(line) && m[2].startsWith(">") ||
-        /^\s*[\w$]+\([\w$]+:\s*[\w$]+\s*[,)]/.test(line) && !/(?:password|secret|token|key)\s*=/i.test(line) ||
-        /^\s*[\w$]+\s*=\s*[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)+[;,]?\s*$/.test(line) ||
-        /^\s*\w*Permissions?\s*:\s*\d+,?\s*$/.test(line)
-      )) return redactTokens(line) + cr;
-      // Keep these code forms visible and still scan them for token values.
-      if (m && (
-        /^\s*bypassPermissions\s*:\s*(?:true|false)\s*,?\s*$/.test(line) ||
-        /^\s*tokenize\s*=\s*(["'\x60])(?:unicode61|ascii|porter|trigram)(?: [\w -]+)?\1\s*[,;]?\s*$/.test(line) ||
-        /^\s*(?:fields\[key\]\s*=|(?:compatibilityKey|dedupeKey)\s*:)\s*[\w$.]+(?:\([\w$.,\s]*\))?\s*[,;]?\s*$/.test(line) ||
-        /^\s*Object\.entries\([\w$.]+\)\.filter\(\(\[key\]\)\s*=>\s*key\s*[!=]==?\s*(['"])[\w.-]+\1\)\s*;?\s*$/.test(line)
-      )) return redactTokens(line) + cr;
-      // Keep declarations with quoted values protected even when a language keyword precedes the name.
-      const assignment = /^(\s*(?:(?:export|const|let|var|private|public|readonly|static)\s+)*[\w$.]+\s*(?::\s*\w+\s*)?=\s*)["'`]/.exec(line);
-      if (assignment && /key|token|secret|pass|credential/i.test(assignment[1])) {
-        return assignment[1] + REDACTION_MARKER + cr;
-      }
-    }
     if (this.fileMode === "package" && m) {
       if (m[1].trimStart().startsWith('"keywords"') && (m[2] === "[" || /^\[\s*(?:"[^"\\]*"\s*(?:,\s*"[^"\\]*"\s*)*)?\],?\s*$/.test(m[2]))) {
         return redactTokens(line) + cr;
@@ -153,6 +156,8 @@ function modeForFile(file: string): "strict" | "source" | "package" {
 }
 
 export function redactText(text: string, options?: { file?: string; patch?: boolean }): string {
-  const r = new StreamRedactor(options?.patch ? "patch" : modeForFile(options?.file ?? ""));
+  const mode = options?.patch ? "patch" : modeForFile(options?.file ?? "");
+  if (mode === "source") return text;
+  const r = new StreamRedactor(mode);
   return r.feed(text) + r.end();
 }

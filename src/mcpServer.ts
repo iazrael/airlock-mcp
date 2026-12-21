@@ -1,7 +1,8 @@
+import { Worker } from "node:worker_threads";
 import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { createFile, deleteFile, editFiles, listDir, readFiles, searchText, type FsContext } from "./tools/fsTools.js";
+import { createFile, deleteFile, editFiles, listDir, readFiles, type FsContext } from "./tools/fsTools.js";
 import { DEFAULT_PUSH_PREFIXES, gitRead, gitWrite, listWorktrees, validatePushPrefixes } from "./tools/gitTools.js";
 import { JobManager } from "./jobs/jobManager.js";
 import { BridgeError, resolveSafe } from "./security/pathGuard.js";
@@ -30,6 +31,8 @@ async function wrap(fn: () => unknown | Promise<unknown>) {
 const PKG_VERSION: string = (JSON.parse(
   fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 ) as { version: string }).version;
+
+let activeSearches = 0;
 
 export function createMcpServer(deps: McpDeps): McpServer {
   const server = new McpServer({
@@ -70,7 +73,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   // MCP annotations: unset hints default to destructiveHint:true, which makes hosts like
   // Gemini re-confirm every call even after "always allow".
   const RO = { readOnlyHint: true, destructiveHint: false } as const;
-  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_files backs up first; create_file refuses existing paths; git_push is prefix-whitelisted & non-force
+  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_files backs up first; create_file refuses existing paths
   // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —
   // per-call consent there is the intended gate for arbitrary execution and git writes.
 
@@ -118,7 +121,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     description:
       "Read 1..20 UTF-8 files or line ranges under one cwd (default 1..500, capped at 500 lines per item; max 5MiB per file). " +
       'Returns results in request order with 1-based "<line>|<text>" prefixes (strip "<line>|" before copying into edit_files). ' +
-      "Secrets are redacted to [已打码]; .env/.ssh/*.pem/*.key and binary files are refused per item. " +
+      "Source files are unmasked. Other files redact secrets to [已打码]; .env/.ssh/*.pem/*.key and binary files are refused per item. " +
       "On OUTPUT_LIMIT (256KiB shared budget), retry that item with fewer lines or in a smaller batch.",
     inputSchema: {
       ...fileParams,
@@ -135,7 +138,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     description:
       "Search UTF-8 files under a cwd-relative directory or file for a literal string or regex. " +
       "Respects nested .gitignore files by default. Narrow results with glob or file_ext. Set cwd to the target worktree, as traversal skips .worktrees and _worktrees. " +
-      "Matches redacted text and skips binary and secret files. Prefer this over job_start + rg/grep.",
+      "Runs in an isolated worker with a 5-second timeout. Matches raw source or redacted non-source text and skips binary and secret files. Prefer this over job_start + rg/grep.",
     inputSchema: {
       ...fileParams,
       query: z.string().min(1).describe("Literal search string, or JavaScript regex pattern when is_regex is true."),
@@ -146,7 +149,36 @@ export function createMcpServer(deps: McpDeps): McpServer {
       file_ext: z.array(z.string()).optional().describe('Optional file extension filter, e.g. [".ts", ".md"] or ["ts", "md"].'),
       max_matches: z.number().int().min(1).max(200).optional().describe("Maximum matching lines to return, 1..200 (default 50)."),
     },
-  }, (a) => wrap(() => searchText(fsCtxFor(a), a)));
+  }, (a) => wrap(async () => {
+    const ctx = fsCtxFor(a);
+    if (activeSearches >= 3) throw new BridgeError("SEARCH_LIMIT", "too many concurrent searches");
+    // A synchronous filesystem scan or regexp cannot be interrupted on the MCP thread.
+    const dev = import.meta.url.endsWith(".ts");
+    const entry = new URL(dev ? "./tools/searchWorker.ts" : "./tools/searchWorker.js", import.meta.url);
+    const worker = new Worker(dev
+      ? `require("tsx/cjs/api").require(${JSON.stringify(entry.href)}, ${JSON.stringify(import.meta.url)})`
+      : entry, {
+      eval: dev, workerData: { ctx, input: a }, env: {}, execArgv: [],
+      resourceLimits: { maxOldGenerationSizeMb: 128 },
+    });
+    activeSearches++;
+    worker.once("exit", () => { activeSearches--; });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new BridgeError("SEARCH_TIMEOUT", "search exceeded 5 seconds")), 5000);
+        worker.once("message", ({ result, code, message }) => {
+          if (code) reject(new BridgeError(code, message));
+          else resolve(result);
+        });
+        worker.once("error", reject);
+        worker.once("exit", () => reject(new BridgeError("SEARCH_FAILED", "search worker exited without a result")));
+      });
+    } finally {
+      clearTimeout(timer);
+      void worker.terminate().catch(error => console.error("search termination failed", error.code));
+    }
+  }));
 
   const editRange = {
     start_line: z.number().int().positive().optional().describe("First line in the exact-match range, inclusive (default 1)."),
@@ -157,7 +189,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     annotations: REVERSIBLE_WRITE,
     description:
       "Apply 1..20 ordered edits to existing files. Each old_text must match exactly once unless expected_replacements is set. Same-file edits see preceding changes. " +
-      "Returns before/after line ranges in edit_results in request order. Set dry_run to preview the entire batch without writes or backups. " +
+      "Returns before/after line ranges in edit_results in request order. Set dry_run to preview the entire batch (source unmasked) without writes or backups. " +
       "Validates all edits before writing, backs up each file once and attempts to restore earlier writes on failure. " +
       'Do NOT include "<line>|" prefixes from read_files in old_text/new_text. Rejects text containing [已打码]. Max 5MiB total.',
     inputSchema: {
@@ -199,7 +231,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     annotations: RO,
     description:
       "Read-only git inspection on any directory or worktree inside the selected project (e.g. main repo, '.worktrees/foo', '_worktrees/bar'). " +
-      "Supports status, diff, log, show, worktree_list, and remote_head (queries origin). Hooks are disabled and output is redacted and capped at 200KiB. " +
+      "Supports status, diff, log, show, worktree_list, and remote_head (queries origin). Hooks are disabled and source patches are unmasked and output is capped at 200KiB. " +
       "Prefer this over job_start for read-only git commands.",
     inputSchema: {
       ...projectParam,
@@ -217,29 +249,32 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("git_write", {
     description:
       "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
-      "Supports worktree_add, worktree_remove, add, and commit. No push/remote/fetch/pull/config (use git_push for sanctioned git push).",
+      "Supports worktree_add, worktree_remove, add, commit and fetch (origin only, main/master or allowed development branches). For add, use update_tracked=true without paths to stage only tracked changes and deletions under cwd. No push/remote/pull/config (use git_push for sanctioned git push).",
     inputSchema: {
       ...projectParam,
-      action: z.enum(["worktree_add", "worktree_remove", "add", "commit"]).describe("Write git operation to run."),
+      action: z.enum(["worktree_add", "worktree_remove", "add", "commit", "fetch"]).describe("Write git operation to run."),
       cwd: z.string().min(1).describe('Required workspace-relative target directory or worktree path (pass "." for the main repo, or a worktree path like ".worktrees/bot-memory").'),
-      branch: z.string().optional().describe('Optional new branch name for action="worktree_add" (defaults to "wt/<basename of cwd>").'),
-      paths: z.array(z.string()).optional().describe('Required for action="add": explicit file or subdirectory paths relative to cwd (do NOT pass ".").'),
+      branch: z.string().optional().describe('Required remote branch for fetch. Optional new branch name for action="worktree_add" (defaults to "wt/<basename of cwd>").'),
+      paths: z.array(z.string()).optional().describe('Required for add unless update_tracked is true: explicit file or subdirectory paths relative to cwd (do NOT pass ".").'),
+      update_tracked: z.boolean().optional().describe("For add only, stage tracked changes and deletions under cwd. Omit paths."),
       message: z.string().optional().describe('Required for action="commit": commit message.'),
       ref: z.string().optional().describe('Optional base ref for action="worktree_add" (defaults to HEAD).'),
     },
-  }, (a) => wrap(() => gitWrite(rootFor(a.project), a)));
+  }, (a) => wrap(() => gitWrite(rootFor(a.project), a, pushPrefixes)));
 
   server.registerTool("git_push", {
-    annotations: REVERSIBLE_WRITE,
+    annotations: { readOnlyHint: false, destructiveHint: true },
     description:
       "Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled, output redacted). " +
+      "To rewrite history, pass force_with_lease with the full remote SHA verified via git_read remote_head. This can discard commits. " +
       `Allowed branch prefixes: ${pushPrefixList}. If still running after the default 20-second wait, returns a job_id for job_status or job_log. Follow that job before retrying.`,
     inputSchema: {
       ...projectParam,
       branch: z.string().describe(`Branch name to push to origin (must match "<prefix>/<name>", allowed prefixes: ${pushPrefixList}; no "..", no refspecs, no flags).`),
       cwd: z.string().optional().describe('Workspace-relative directory or worktree path (default "."; e.g. ".worktrees/bot-memory").'),
+      force_with_lease: z.string().optional().describe("Rewrite this branch only if its remote tip equals this full SHA from git_read remote_head. Can discard commits."),
       set_upstream: z.boolean().optional().describe("Set upstream tracking reference (-u / --set-upstream; default false)."),
-      wait_seconds: z.number().int().min(0).max(25).optional().describe("Request job-style output after waiting 0..25 seconds. If omitted, wait 20 seconds and return stdout/stderr on fast completion or job_id if still running."),
+      wait_seconds: z.number().int().min(0).max(60).optional().describe("Request job-style output after waiting 0..60 seconds. If omitted, wait 20 seconds and return stdout/stderr on fast completion or job_id if still running."),
       timeout_seconds: z.number().int().min(1).max(120).optional().describe("Maximum push runtime in seconds, 1..120 (default 60)."),
     },
   }, (a) => wrap(() => deps.jobs.startGitPush(rootFor(a.project), a, a.project)));
@@ -247,12 +282,12 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_start", {
     description:
       "Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
-      "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ with a private per-job HOME and a separate private TMPDIR " +
+      "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ with a private per-job HOME (os.homedir() will not locate host CLI installations) and a separate private TMPDIR " +
       "(exception: sanctioned git push keeps real HOME for ssh keys). " +
       `git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, prefer git_push (only "push origin <prefix>/<name>" is allowed; prefixes: ${pushPrefixList}). ` +
-      'gh allows only "pr create/view/list/diff/checks" (GH_TOKEN injected from bridge .env; pr create blocks -F/-T/--template/--attach/--body-file/--recover). ' +
+      'gh allows only "pr create/view/list/diff/checks/edit" (GH_TOKEN injected from bridge .env; pr edit accepts optional PR number then inline --title/--body only, pr create blocks -F/-T/--template/--attach/--body-file/--recover). ' +
       'For PRs, use command="gh" with args=["pr","view","123","--repo","owner/repo"] to avoid client URL restrictions. ' +
-      "rg/grep block --hidden/--no-ignore/-u/-. Pass wait_seconds (1..25) for short commands to get exit_code and log_tail in one round-trip.",
+      "rg/grep block --hidden/--no-ignore/-u/-. Pass wait_seconds (1..60) for short commands to get exit_code and log_tail in one round-trip.",
     inputSchema: {
       ...projectParam,
       command: z.string().describe('Executable name or path (no shell syntax, e.g. "npm", "npx", "node", "git", "gh").'),
@@ -260,7 +295,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       env: z.record(z.string(), z.string().max(256)).optional().describe("Optional overrides for NODE_ENV, TZ, CI, NO_COLOR and FORCE_COLOR only."),
       cwd: z.string().optional().describe('Workspace-relative working directory (default "."; use "_worktrees/<name>" to run inside a worktree).'),
       timeout_seconds: z.number().int().min(1).max(5400).optional().describe("Maximum runtime in seconds, 1..5400 (default 1800)."),
-      wait_seconds: z.number().int().min(0).max(25).optional().describe("Optional short-blocking wait (0..25s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call."),
+      wait_seconds: z.number().int().min(0).max(60).optional().describe("Optional short-blocking wait (0..60s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call."),
       tail_lines: z.number().int().min(1).max(500).optional().describe("When wait_seconds > 0, number of trailing log lines to include, 1..500 (default 120)."),
     },
   }, (a) => wrap(() => deps.jobs.start({
@@ -278,11 +313,12 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_status", {
     annotations: RO,
     description:
-      "Get job status, exit code, and redacted log tail. " +
-      "If log_tail_truncated is true, use job_log with the same job_id to search earlier output. log_cap_reached means capture stopped at 32MiB.",
+      "Get job status, exit code, and redacted log tail. Set only_failures=true to search captured logs for likely failures instead of returning the tail. " +
+      "If log_tail_truncated is true, use job_log with the same job_id to search the captured output. log_cap_reached means capture stopped at 32MiB.",
     inputSchema: {
       job_id: z.string().describe("Job UUID returned by job_start, git_push, or job_list."),
-      wait_seconds: z.number().int().min(0).max(25).optional().describe("Seconds to block waiting for completion, 0..25 (default 0; resolves early when the job ends)."),
+      wait_seconds: z.number().int().min(0).max(60).optional().describe("Seconds to block waiting for completion, 0..60 (default 0; resolves early when the job ends)."),
+      only_failures: z.boolean().optional().describe("Search captured logs for common failure markers, returning the first tail_lines matches in log_tail. Heuristic, check exit_code."),
       tail_lines: z.number().int().min(1).max(500).optional().describe("Number of trailing log lines to return, 1..500 (default 120)."),
     },
   }, (a) => wrap(() => deps.jobs.status(a)));

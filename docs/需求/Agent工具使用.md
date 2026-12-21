@@ -1,5 +1,5 @@
 # Agent 工具使用
-> 基准：360286e / 2026-12-21
+> 基准：d6e588b / 2026-12-22
 
 ## 在指定工作树修改文件
 
@@ -11,6 +11,8 @@
 {"project":"cloudcli","cwd":".worktrees/bot-memory","query":"finishRun","glob":["*.ts","!*.test.ts"]}
 ```
 
+源码读取、搜索、编辑预览和 Git 补丁保留原文，包括硬编码凭据。文件类型按 `src/security/credentialPrivacy.ts` 中的扩展名判断，配置和未知类型仍打码。不要把凭据写入源码。搜索返回 `SEARCH_TIMEOUT` 时缩小目录或简化正则。
+
 用 `read_files` 一次获取多段源码。按请求顺序检查每项的内容或错误码。遇到 `OUTPUT_LIMIT` 时缩小行范围或减少文件数。编辑时去掉行号，不能回写打码占位符。
 
 ```json
@@ -21,7 +23,7 @@
 
 ## 预览修改及定位结果
 
-给 `edit_files` 传顶层的 `dry_run: true`。工具会按正常顺序执行预检，返回替换数、前后行范围和打码后的替换片段，文件和备份都不会写入。预览通过后，可用同一请求去掉 `dry_run` 再执行。正式执行会重新预检。
+给 `edit_files` 传顶层的 `dry_run: true`。工具会按正常顺序执行预检，返回替换数、前后行范围和替换片段，文件和备份都不会写入。预览通过后，可用同一请求去掉 `dry_run` 再执行。正式执行会重新预检。
 
 从 `edit_results` 按请求顺序取每一步的 `changes`。同一文件的每一步按该步前后的内容计算，后来步骤可能继续改变行号。行号从 1 开始，包含首尾。删除的 `after` 指向删除位置。每步最多报告 20 处，超出时 `changes_truncated` 为真。预览中的替换前后片段各最多 512 字符。
 
@@ -31,13 +33,25 @@
 
 ## 找到长日志中间的错误
 
+`job_start`、`job_status` 和 `git_push` 的 `wait_seconds` 最多 60 秒。客户端请求超时为 60 秒时建议传 55。普通任务的 `os.homedir()` 指向隔离目录，查不到宿主用户目录里的 CLI。
+
+给 `job_status` 传 `only_failures: true`，可从已采集日志开头找出含 ✖、FAIL、Error 等标记的前 `tail_lines` 行。结果在 `log_tail`，可能误报或漏报，任务成败看退出码。
+
 当 `job_status` 的尾部日志不够时，用原任务 ID 调用 `job_log`。默认按字面量区分大小写检索。可用 `is_regex: true` 匹配每行前 4096 个字符、用 `case_sensitive: false` 忽略大小写。省略 query 可顺序浏览。把返回的 next_line 传给下一次的 from_line，直到 next_line 为空。clipped 表示单行展示被截断，log_cap_reached 表示采集已到上限，后续未保存的日志无法补读。
 
 ```json
 {"job_id":"替换为任务 ID","query":"✖|FAIL|error TS","is_regex":true,"case_sensitive":false,"context_lines":2,"limit":50}
 ```
 
+## 更新远端引用、暂存和修改 PR
+
+- `git_write(action="fetch", cwd=".", branch="main")` 只从 origin 更新指定的 main、master 或白名单分支的远端跟踪引用。工作区内容不变。
+- `git_write(action="add", cwd=".", update_tracked=true)` 暂存该目录内已跟踪文件的修改和删除。不要同时传 paths。遇到受保护路径整批拒绝。
+- 用 `job_start` 执行 `gh`，例如 `["pr","edit","86","--title","新标题","--body","新正文"]`。可省略 PR 编号使用当前分支。只允许直接传标题或正文，禁止从文件读取。
+
 ## 推送较慢的分支
+
+要改写白名单开发分支历史，先用 `remote_head` 核实远端提交，确认可覆盖后把完整的 `remote_sha` 作为 `git_push` 的 `force_with_lease` 字符串传入。远端变化导致拒绝时先检查新提交。禁止无条件强推。
 
 `git_push` 默认最多等 20 秒。较快完成的推送仍返回 `stdout` 和 `stderr`，还在运行时会返回 `status: "running"` 和 `job_id`。用该 ID 调用 `job_status` 或 `job_log` 续查同一次推送。显式传 `wait_seconds` 会等指定秒数，并始终返回任务格式，传 0 可立即返回。等待时间和推送总超时分别计算。确认远端接收时，用 `git_read(action="remote_head", branch="feat/example")` 比较本地分支和 `origin` 实际推送目标的 SHA。多个目标须全部一致才会返回 `matches: true`。分支不存在或各目标 SHA 不一致时，`remote_sha` 为 `null`，可查看按目标顺序返回的 `remote_shas`。
 

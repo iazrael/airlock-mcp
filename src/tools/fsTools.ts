@@ -367,9 +367,9 @@ interface TextEdit {
 const MAX_REPORTED_CHANGES = 20;
 const MAX_PREVIEW_CHARS = 512;
 
-function previewEditText(edit: TextEdit) {
-  const oldText = redactText(edit.old_text);
-  const newText = redactText(edit.new_text);
+function previewEditText(edit: TextEdit, file: string) {
+  const oldText = redactText(edit.old_text, { file });
+  const newText = redactText(edit.new_text, { file });
   return {
     old_text: oldText.slice(0, MAX_PREVIEW_CHARS),
     new_text: newText.slice(0, MAX_PREVIEW_CHARS),
@@ -504,7 +504,7 @@ export function editFiles(
     state.replacements += count;
     edit_results.push({
       path: state.path, replacements: count, changes, changes_truncated,
-      ...(input.dry_run ? { preview: previewEditText(e) } : {}),
+      ...(input.dry_run ? { preview: previewEditText(e, p.rel) } : {}),
     });
   }
 

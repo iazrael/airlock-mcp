@@ -481,9 +481,9 @@ describe("4d. read-only search_text", () => {
     expect(re.matches).toHaveLength(1);
     expect(re.matches[0].line).toBe(1);
 
-    // secrets inside .env or redacted inline tokens must never be searchable
+    // Secret paths remain blocked, source text is searchable verbatim
     expect(searchText(ctx, { query: "abc_secret_env" }).matches).toEqual([]);
-    expect(searchText(ctx, { query: "sk-1234567890abcdefghij" }).matches).toEqual([]);
+    expect(searchText(ctx, { query: "sk-1234567890abcdefghij" }).matches).toHaveLength(1);
     // symlinks pointing outside must never be searched
     expect(searchText(ctx, { query: "outside" }).matches).toEqual([]);
   });
@@ -623,7 +623,9 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     process.env.GH_TOKEN = "github_pat_testtoken1234567890";
     expect(validateCommand("gh", ["pr", "view"])).toEqual({ keepHome: false, gh: true, git: false });
     expect(validateCommand("gh", ["pr", "create", "--repo", "x/y", "--title", "t"]).gh).toBe(true);
-    for (const a of [["api", "repos/x/y"], ["auth", "token"], ["release", "create"], ["workflow", "run"],
+    expect(validateCommand("gh", ["pr", "edit", "86", "--title", "New", "--body", "- test"]).gh).toBe(true);
+    for (const a of [["pr", "edit", "86", "--body-file", "file"], ["pr", "edit", "--base", "main"],
+      ["pr", "edit", "86", "-bF", "file"], ["api", "repos/x/y"], ["auth", "token"], ["release", "create"], ["workflow", "run"],
       ["repo", "view"], ["extension", "list"], [], ["pr"], ["pr", "checkout"], ["pr", "merge"], ["pr", "ready"],
       ["pr", "create", "--body-file", "/Users/x/.ssh/id_ed25519"], ["pr", "create", "-F", "/tmp/x"],
       ["pr", "comment", "--body-file=/tmp/x"], ["pr", "create", "-F=/tmp/x"], ["pr", "create", "-F/tmp/x"],
@@ -1051,7 +1053,17 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["edit_files", "edit_results"],
         ["create_file", "edit_files"],
         ["delete_file", "expected_sha256"],
+        ["read_files", "unmasked"],
+        ["search_text", "raw source"],
+        ["edit_files", "source unmasked"],
+        ["git_read", "source patches"],
+        ["git_write", "fetch"],
+        ["git_write", "update_tracked"],
+        ["git_push", "force_with_lease"],
         ["git_push", "job_status"],
+        ["job_start", "pr edit"],
+        ["job_start", "os.homedir()"],
+        ["job_status", "only_failures"],
         ["job_start", "--repo"],
         ["job_status", "job_log"],
         ["job_log", "is_regex"],
@@ -1066,9 +1078,10 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       for (const ro of ["list_projects", "list_dir", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
         expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
       }
-      for (const rw of ["edit_files", "create_file", "git_push"]) {
+      for (const rw of ["edit_files", "create_file"]) {
         expect(byName.get(rw)?.annotations, rw).toMatchObject({ readOnlyHint: false, destructiveHint: false });
       }
+      expect(byName.get("git_push")?.annotations).toMatchObject({ destructiveHint: true });
       expect(byName.get("delete_file")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
       for (const d of ["git_write", "job_start", "job_stop"]) {
         expect(byName.get(d)?.annotations, d).toBeUndefined();

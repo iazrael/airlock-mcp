@@ -32,7 +32,7 @@ const BLOCKED_BINARIES = new Set([
 ]);
 const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
 // gh carries the account's GitHub privileges; only PR flow is sanctioned
-const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks"]);
+const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks", "edit"]);
 const JOB_ENV_KEYS = new Set(["NODE_ENV", "TZ", "CI", "NO_COLOR", "FORCE_COLOR"]);
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 
@@ -182,7 +182,16 @@ export function validateCommand(command: string, args: string[], pushPrefixes: s
   }
   if (base === "gh") {
     if (args[0] !== "pr" || !GH_ALLOWED.has(args[1] ?? "")) {
-      throw new BridgeError("COMMAND_BLOCKED", 'gh only allows "pr create/view/list/diff/checks"');
+      throw new BridgeError("COMMAND_BLOCKED", 'gh only allows "pr create/view/list/diff/checks/edit"');
+    }
+    if (args[1] === "edit") {
+      let i = /^[1-9]\d*$/.test(args[2] ?? "") ? 3 : 2;
+      if (i === args.length) throw new BridgeError("COMMAND_BLOCKED", "pr edit requires a title or body");
+      for (; i < args.length; i += 2) {
+        if (!["--title", "-t", "--body", "-b"].includes(args[i]) || args[i + 1] === undefined) {
+          throw new BridgeError("COMMAND_BLOCKED", "pr edit allows only an optional PR number and inline --title/--body");
+        }
+      }
     }
     if (args[1] === "create" && hasBlockedGhCreateFlags(args.slice(2))) {
       throw new BridgeError("COMMAND_BLOCKED", "-F/-T/--template/--attach/--body-file/--recover read local files into the PR body; use inline --body");
@@ -274,7 +283,7 @@ export class JobManager {
       throw new BridgeError("CWD_NOT_FOUND", `working directory not found: ${safeCwd.rel || "."}`);
     }
     const timeoutS = Math.min(Math.max(input.timeout_seconds ?? 1800, 1), MAX_TIMEOUT_S);
-    const waitS = Math.min(Math.max(input.wait_seconds ?? 0, 0), 25);
+    const waitS = Math.min(Math.max(input.wait_seconds ?? 0, 0), 60);
 
     const id = randomUUID();
     const dirName = `mcp-job-${randomUUID()}`;
@@ -442,16 +451,23 @@ export class JobManager {
     return { running, max_concurrent: MAX_CONCURRENT, jobs };
   }
 
-  async status(input: { job_id: string; wait_seconds?: number; tail_lines?: number }) {
+  async status(input: { job_id: string; wait_seconds?: number; tail_lines?: number; only_failures?: boolean }) {
     const job = this.get(input.job_id);
-    const wait = Math.min(Math.max(input.wait_seconds ?? 0, 0), 25);
+    const wait = Math.min(Math.max(input.wait_seconds ?? 0, 0), 60);
     const tail = Math.min(Math.max(input.tail_lines ?? 120, 1), 500);
     if (job.status === "running" && wait > 0) {
       let t: NodeJS.Timeout;
       await Promise.race([job.done, new Promise<void>((r) => (t = setTimeout(r, wait * 1000)))]);
       clearTimeout(t!);
     }
-    const { text, truncated } = this.tailLog(job, tail);
+    const failures = input.only_failures ? await this.log({
+      job_id: job.id, limit: tail, is_regex: true, case_sensitive: false,
+      query: String.raw`[✖×❌]|^\s*not ok\b|\b(?:fail(?:ed|ure|ures)?|[a-z]*error|fatal|panic)\b`,
+    }) : undefined;
+    const { text, truncated } = failures ? {
+      text: failures.lines.map(line => line.text).join("\n"),
+      truncated: failures.next_line !== null || failures.lines.some(line => line.clipped),
+    } : this.tailLog(job, tail);
     return {
       job_id: job.id,
       status: job.status,

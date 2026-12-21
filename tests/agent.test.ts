@@ -27,10 +27,12 @@ async function call(name: string, args: Record<string, unknown>) {
   return JSON.parse((result.content as { text: string }[])[0].text);
 }
 
-it("keeps expressions searchable and credentials masked in source and patches", async () => {
+it("returns source verbatim in reads, searches, previews and patches", async () => {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
   git("init", "-q");
   const lines = [
+    "token: string", "botRunToken?: string", "abortKey: string", "key: activeWorkbenchKey",
+    "bypassPermissions: 'yolo'", "freeTokens: number", "Bearer sample",
     "bypassPermissions: true,",
     "issueSessionToken(botId: string, ...)",
     "Object.entries(value).filter(([key]) => key !== 'id')",
@@ -44,9 +46,13 @@ it("keeps expressions searchable and credentials masked in source and patches", 
   git("add", "-N", "code.ts");
   for (const text of [(await call("read_files", { files: [{ path: "code.ts" }] })).results[0].content, (await gitRead(root, { action: "diff" })).stdout]) {
     for (const line of lines) expect(text).toContain(line);
-    expect(text).not.toContain("private-value");
+    expect(text).toContain("private-value");
   }
-  expect((await call("search_text", { query: "current.tokenUsage" })).matches).toHaveLength(1);
+  const edits = [{ path: "code.ts", old_text: "token: string", new_text: "token: number" }];
+  expect((await call("edit_files", { edits, dry_run: true })).edit_results[0].preview).toMatchObject({ old_text: edits[0].old_text, new_text: edits[0].new_text });
+  expect((await call("edit_files", { edits })).results[0].replacements).toBe(1);
+  expect((await call("search_text", { query: "token: number" })).matches).toHaveLength(1);
+  expect((await call("search_text", { path: "code.ts", query: "current.tokenUsage" })).matches).toHaveLength(1);
 });
 
 it("keeps package metadata and dependency versions visible while redacting credentials", async () => {
@@ -322,4 +328,75 @@ it("bounds reported ranges and masks credential literals in preview snippets", a
   expect(preview.edit_results[0].changes_truncated).toBe(true);
   expect(preview.edit_results[0].preview.new_text).toBe("PASSWORD=[已打码]");
   expect(fs.readFileSync(file, "utf8")).toBe(original);
+});
+
+it("keeps the session usable after search errors and finds literal colons", async () => {
+  fs.writeFileSync(path.join(root, "memory.ts"), "':memory:'\n");
+  const search = (query: string, is_regex = false) => call("search_text", { path: "memory.ts", query, is_regex });
+  expect((await search("[", true)).code).toBe("INVALID_REGEX");
+  fs.writeFileSync(path.join(root, "slow.ts"), "a".repeat(1000) + "!");
+  expect((await call("search_text", { path: "slow.ts", query: "^(a+)+$", is_regex: true })).code).toBe("SEARCH_TIMEOUT");
+  for (const q of [":memory:", ":memory:", "':memory:'"]) expect((await search(q)).matches).toHaveLength(1);
+}, 10_000);
+
+it("finds early failures beyond the tail and accepts longer waits", async () => {
+  const job = await call("job_start", { command: "node", args: ["-e", "console.log('✖ failed test'); console.log('noise\\n'.repeat(300))"], wait_seconds: 60 });
+  const status = await call("job_status", { job_id: job.job_id, wait_seconds: 60, only_failures: true });
+  expect(status.log_tail).toBe("✖ failed test");
+  expect((await call("job_status", { job_id: job.job_id })).log_tail).toContain("noise");
+});
+
+it("limits fetch, tracked updates and explicit leases", async () => {
+  const cwd = "controlled";
+  const dir = path.join(root, cwd);
+  fs.mkdirSync(dir);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir }).toString().trim();
+  git("init", "-q", "-b", "feat/topic");
+  git("init", "--bare", "-q", "../origin.git");
+  git("remote", "add", "origin", "../origin.git");
+  fs.mkdirSync(path.join(dir, "sub"));
+  for (const file of ["sub/a", "outside"]) fs.writeFileSync(path.join(dir, file), "base");
+  git("add", "sub/a", "outside");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  git("push", "-q", "origin", "HEAD:main", "HEAD:feat/topic");
+  git("update-ref", "-d", "refs/remotes/origin/main");
+  expect((await call("git_write", { cwd, action: "fetch", branch: "main" })).stdout).toBeDefined();
+  expect(git("rev-parse", "origin/main")).toBe(base);
+  expect((await call("git_write", { cwd, action: "fetch", branch: "main:other" })).code).toBe("GIT_BLOCKED");
+  for (const file of ["sub/a", "outside", "sub/new"]) fs.writeFileSync(path.join(dir, file), "changed");
+  const add = { cwd: cwd + "/sub", action: "add", update_tracked: true };
+  expect((await call("git_write", { ...add, paths: ["new"] })).code).toBe("GIT_BLOCKED");
+  await call("git_write", add);
+  expect(git("diff", "--cached", "--name-only")).toBe("sub/a");
+  fs.writeFileSync(path.join(dir, "sub/.env.example"), "fixture");
+  git("add", "sub/.env.example");
+  fs.writeFileSync(path.join(dir, "sub/.env.example"), "modified");
+  expect((await call("git_write", add)).code).toBe("PATH_FORBIDDEN");
+  git("commit", "--amend", "-qm", "replacement");
+  const push = { cwd, branch: "feat/topic", force_with_lease: base };
+  expect((await call("git_push", { ...push, branch: "master" })).code).toBe("GIT_BLOCKED");
+  expect((await call("git_push", push)).stdout).toBeDefined();
+  git("commit", "--amend", "-qm", "again");
+  expect((await call("git_push", push)).code).toBe("GIT_FAILED");
+});
+
+it("classifies quoted source and protected paths in real Git patches", async () => {
+  const cwd = "patches";
+  const dir = path.join(root, cwd);
+  fs.mkdirSync(dir);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir });
+  git("init", "-q");
+  git("config", "core.quotePath", "true");
+  fs.writeFileSync(path.join(dir, "中文.ts"), "token: string\n");
+  fs.writeFileSync(path.join(dir, "id_rsa.js"), "token: hidden-fixture\n");
+  fs.writeFileSync(path.join(dir, "config.yml"), "++ b/example.ts\nsecret: hidden-fixture\n");
+  git("add", "-N", "中文.ts", "id_rsa.js", "config.yml");
+  const patch = (await call("git_read", { cwd, action: "diff" })).stdout;
+  expect(patch).toContain("+token: string");
+  expect(patch).not.toContain("hidden-fixture");
+});
+
+it("blocks file-based PR edits before starting gh", async () => {
+  expect((await call("job_start", { command: "gh", args: ["pr", "edit", "86", "--body-file", "file"] })).code).toBe("COMMAND_BLOCKED");
 });
