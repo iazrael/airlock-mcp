@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/icon-128.png" width="96" alt="Airlock 图标" />
-</p>
-
-# airlock-mcp
+<h1 align="center">
+  <img src="assets/icon-512.png" width="40" alt="AirlockMCP logo" align="absmiddle" /> AirlockMCP
+</h1>
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
