@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -6,7 +6,7 @@ import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { OAuthServer } from "./auth/oauth21.js";
-import { JobManager } from "./jobs/jobManager.js";
+import { DEFAULT_PUSH_PREFIXES, JobManager } from "./jobs/jobManager.js";
 import { createMcpServer } from "./mcpServer.js";
 import { pruneBackups } from "./tools/fsTools.js";
 
@@ -28,6 +28,25 @@ export interface BridgeConfig {
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
 const HOUSEKEEPING_INTERVAL_MS = 30 * 60 * 1000;
+const ASSETS_DIR = new URL("../assets/", import.meta.url);
+
+interface StaticAsset {
+  contentType: string;
+  body: Buffer;
+  hash: string;
+}
+
+const loadAsset = (file: string, contentType: string): StaticAsset => {
+  const body = fs.readFileSync(new URL(file, ASSETS_DIR));
+  const hash = createHash("sha256").update(body).digest("hex").slice(0, 8);
+  return { contentType, body, hash };
+};
+
+const STATIC_ASSETS: Record<"favicon" | "icon128" | "icon64", StaticAsset> = {
+  favicon: loadAsset("favicon.ico", "image/x-icon"),
+  icon128: loadAsset("icon-128.png", "image/png"),
+  icon64: loadAsset("icon-64.png", "image/png"),
+};
 
 interface SessionEntry {
   transport: StreamableHTTPServerTransport;
@@ -47,8 +66,18 @@ export function createBridge(cfg: BridgeConfig) {
   if (!roots["default"]) roots["default"] = root;
   const baseUrl = cfg.publicBaseUrl.replace(/\/+$/, "");
   const oauth = new OAuthServer({ baseUrl, pathSecret: cfg.pathSecret, storePath: path.join(cfg.dataDir, "oauth_store.json") });
-  const jobs = new JobManager(cfg.gitPushPrefixes, cfg.jobTempRoot);
+  const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
+  const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot);
   const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
+  const serverIcons = [
+    { src: `${baseUrl}/${cfg.pathSecret}/icon.png?v=${STATIC_ASSETS.icon128.hash}`, mimeType: "image/png", sizes: ["128x128"] },
+    { src: `${baseUrl}/${cfg.pathSecret}/icon-64.png?v=${STATIC_ASSETS.icon64.hash}`, mimeType: "image/png", sizes: ["64x64"] },
+  ];
+  const staticRoutes = new Map<string, StaticAsset>([
+    ["/favicon.ico", STATIC_ASSETS.favicon],
+    [`/${cfg.pathSecret}/icon.png`, STATIC_ASSETS.icon128],
+    [`/${cfg.pathSecret}/icon-64.png`, STATIC_ASSETS.icon64],
+  ]);
   const sessions = new Map<string, SessionEntry>();
 
   const runHousekeeping = () => {
@@ -120,7 +149,7 @@ export function createBridge(cfg: BridgeConfig) {
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        const server = createMcpServer({ root, roots, jobs, backupDir });
+        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons });
         await server.connect(transport);
         return transport.handleRequest(req, res, body);
       }
@@ -142,6 +171,20 @@ export function createBridge(cfg: BridgeConfig) {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       if (url.pathname === `/${cfg.pathSecret}/mcp`) return await handleMcp(req, res);
+      if (req.method === "GET" || req.method === "HEAD") {
+        const asset = staticRoutes.get(url.pathname);
+        if (asset) {
+          res.writeHead(200, {
+            "Content-Type": asset.contentType,
+            "Content-Length": String(asset.body.length),
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Access-Control-Allow-Origin": "*",
+          });
+          res.end(req.method === "HEAD" ? undefined : asset.body);
+          return;
+        }
+      }
       if (await oauth.handle(req, res, url)) return;
       // 纯 404 无 body：不向探测者暴露这是 JSON API（2026-12-20）
       res.writeHead(404).end();

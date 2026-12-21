@@ -9,7 +9,7 @@ import { OAuthServer } from "../src/auth/oauth21.js";
 import { StreamRedactor, redactText } from "../src/security/credentialPrivacy.js";
 import { resolveSafe } from "../src/security/pathGuard.js";
 import { createFile, editFile, editFiles, listDir, pruneBackups, readFile, searchText } from "../src/tools/fsTools.js";
-import { gitRead, gitWrite } from "../src/tools/gitTools.js";
+import { gitPush, gitRead, gitWrite } from "../src/tools/gitTools.js";
 import { JobManager, jobEnv, validateCommand } from "../src/jobs/jobManager.js";
 import { createBridge } from "../src/app.js";
 
@@ -758,7 +758,7 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
   });
 });
 
-describe("6. split git_read & git_write sandbox", () => {
+describe("6. split git_read, git_write & git_push sandbox", () => {
   const repo = fs.mkdtempSync(path.join(tmp, "repo-"));
   beforeAll(() => {
     const g = (...a: string[]) => execFileSync("git", a, { cwd: repo, stdio: "ignore" });
@@ -831,6 +831,62 @@ describe("6. split git_read & git_write sandbox", () => {
     fs.symlinkSync(tmp, path.join(repo, "linked-wt"));
     await expect(gitWrite(repo, { action: "worktree_add", cwd: "linked-wt" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE/);
   });
+
+  it("git_push pushes whitelisted branches (with optional -u), respects custom prefixes, and blocks unsafe branches/cwds", async () => {
+    const pushRepo = fs.mkdtempSync(path.join(tmp, "git-push-repo-"));
+    const bare = fs.mkdtempSync(path.join(tmp, "git-push-bare-"));
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: pushRepo, stdio: "ignore" });
+    execFileSync("git", ["init", "-q", "--bare", bare]);
+    g("init", "-q", "-b", "main");
+    g("config", "user.email", "t@t"); g("config", "user.name", "t");
+    fs.writeFileSync(path.join(pushRepo, "f.txt"), "1\n");
+    g("add", "."); g("commit", "-q", "-m", "init");
+    g("remote", "add", "origin", bare);
+
+    await gitWrite(pushRepo, { action: "worktree_add", cwd: ".worktrees/mem", branch: "feat/bot-memory" });
+    fs.writeFileSync(path.join(pushRepo, ".worktrees", "mem", "m.txt"), "m\n");
+    await gitWrite(pushRepo, { action: "add", cwd: ".worktrees/mem", paths: ["m.txt"] });
+    await gitWrite(pushRepo, { action: "commit", cwd: ".worktrees/mem", message: "mem" });
+
+    // push with set_upstream from worktree cwd
+    await gitPush(pushRepo, { cwd: ".worktrees/mem", branch: "feat/bot-memory", set_upstream: true });
+    expect(execFileSync("git", ["-C", bare, "branch", "--list", "feat/bot-memory"], { encoding: "utf8" })).toContain("feat/bot-memory");
+    const upstream = execFileSync("git", ["-C", path.join(pushRepo, ".worktrees", "mem"), "rev-parse", "--abbrev-ref", "@{u}"], { encoding: "utf8" }).trim();
+    expect(upstream).toBe("origin/feat/bot-memory");
+
+    // custom pushPrefixes override
+    await gitWrite(pushRepo, { action: "worktree_add", cwd: ".worktrees/demo", branch: "demo/ok" });
+    await expect(gitPush(pushRepo, { branch: "demo/ok" })).rejects.toThrow(/GIT_BLOCKED/);
+    await gitPush(pushRepo, { branch: "demo/ok" }, ["demo"]);
+    expect(execFileSync("git", ["-C", bare, "branch", "--list", "demo/ok"], { encoding: "utf8" })).toContain("demo/ok");
+
+    // same-name tag must NOT be pushed when no local branch exists
+    g("tag", "feat/tag-only");
+    await expect(gitPush(pushRepo, { branch: "feat/tag-only" })).rejects.toThrow(/GIT_FAILED/);
+    expect(execFileSync("git", ["-C", bare, "tag", "--list", "feat/tag-only"], { encoding: "utf8" }).trim()).toBe("");
+
+    // blocked branch shapes (main/master/flags/refspec/traversal)
+    for (const bad of ["", "main", "master", "develop", "release-1", "feature/x", "feat/a:main", "wt/../x", "wt/a..b", "--force", "-u"]) {
+      await expect(gitPush(pushRepo, { branch: bad }), bad).rejects.toThrow(/GIT_BLOCKED/);
+    }
+    // blocked cwds (including symlink escape & ancestor-repo traversal) & nonexistent branch
+    await expect(gitPush(pushRepo, { cwd: ".git", branch: "feat/bot-memory" })).rejects.toThrow(/PATH_FORBIDDEN/);
+    await expect(gitPush(pushRepo, { cwd: "../escape", branch: "feat/bot-memory" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    fs.symlinkSync(tmp, path.join(pushRepo, "sym-escape"));
+    await expect(gitPush(pushRepo, { cwd: "sym-escape", branch: "feat/bot-memory" })).rejects.toThrow(/PATH_OUTSIDE_WORKSPACE/);
+    await expect(gitPush(pushRepo, { cwd: "no-such-dir", branch: "feat/bot-memory" })).rejects.toThrow(/PATH_NOT_FOUND/);
+    await expect(gitPush(pushRepo, { branch: "feat/does-not-exist" })).rejects.toThrow(/GIT_FAILED/);
+    await expect(gitPush(pushRepo, { branch: "feat/bot-memory" }, ["UPPER"])).rejects.toThrow(/COMMAND_INVALID/);
+
+    // GIT_CEILING_DIRECTORIES prevents a non-git project dir from pushing an ancestor git repo
+    const subDir = path.join(pushRepo, "plain-sub");
+    fs.mkdirSync(subDir, { recursive: true });
+    await expect(gitPush(subDir, { branch: "feat/bot-memory" })).rejects.toThrow(/GIT_FAILED/);
+
+    // timeout kills process group and throws GIT_TIMEOUT
+    g("config", "remote.origin.receivepack", "sh -c 'sleep 10'");
+    await expect(gitPush(pushRepo, { cwd: ".worktrees/mem", branch: "feat/bot-memory", timeout_seconds: 1 })).rejects.toThrow(/GIT_TIMEOUT/);
+  });
 });
 
 describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
@@ -842,9 +898,21 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
     try {
       const unauth = await fetch(o + P + "/mcp", { method: "POST", body: "{}" });
       expect(unauth.status).toBe(401);
-      for (const bare of ["/mcp", "/oauth/register", "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server"]) {
+      for (const bare of ["/mcp", "/oauth/register", "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/icon.png"]) {
         expect((await fetch(o + bare, { method: bare === "/oauth/register" ? "POST" : "GET" })).status, bare).toBe(404);
       }
+      // favicon and prefixed icon assets
+      for (const [p, ct] of [
+        ["/favicon.ico", "image/x-icon"],
+        [`${P}/icon.png`, "image/png"],
+        [`${P}/icon-64.png`, "image/png"],
+      ] as const) {
+        const r = await fetch(o + p);
+        expect(r.status, p).toBe(200);
+        expect(r.headers.get("content-type"), p).toBe(ct);
+        expect((await r.arrayBuffer()).byteLength, p).toBeGreaterThan(0);
+      }
+      expect((await fetch(o + "/favicon.ico", { method: "POST" })).status).toBe(404);
       const asm = await (await fetch(`${o}/.well-known/oauth-authorization-server${P}`)).json();
       expect(asm.token_endpoint).toBe(`${BASE}${P}/oauth/token`);
       const prm = await (await fetch(`${o}/.well-known/oauth-protected-resource${P}/mcp`)).json();
@@ -886,6 +954,15 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
       expect(init.status).toBe(200);
       const sid = init.headers.get("mcp-session-id")!;
+      const initBody = await parse(init);
+      expect(initBody.result.serverInfo).toMatchObject({
+        name: "airlock",
+        title: "Airlock",
+        icons: [
+          { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["128x128"] },
+          { src: expect.stringMatching(new RegExp(`^${BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${P}/icon-64\\.png\\?v=[0-9a-f]{8}$`)), mimeType: "image/png", sizes: ["64x64"] },
+        ],
+      });
       await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
 
       const listBody = await parse(await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid));
@@ -894,7 +971,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       const expectedTools = [
         "list_projects", "list_dir", "read_file", "search_text",
         "edit_file", "edit_files", "create_file",
-        "git_read", "git_write",
+        "git_read", "git_write", "git_push",
         "job_start", "job_status", "job_list", "job_stop",
       ];
       expect(tools.map((t) => t.name).sort()).toEqual([...expectedTools].sort());
@@ -902,7 +979,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       for (const ro of ["list_projects", "list_dir", "read_file", "search_text", "git_read", "job_status", "job_list"]) {
         expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
       }
-      for (const rw of ["edit_file", "edit_files", "create_file"]) {
+      for (const rw of ["edit_file", "edit_files", "create_file", "git_push"]) {
         expect(byName.get(rw)?.annotations, rw).toMatchObject({ readOnlyHint: false, destructiveHint: false });
       }
       for (const d of ["git_write", "job_start", "job_stop"]) {
@@ -1024,7 +1101,11 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
       const gs = await call(13, "git_read", { action: "status", project: "proj2" });
       expect(gs.isError).toBeUndefined();
 
-      const emptyProj = await call(14, "read_file", { path: "other.txt", project: "" });
+      const gpBlocked = await call(14, "git_push", { project: "proj2", branch: "main" });
+      expect(gpBlocked.isError).toBe(true);
+      expect(JSON.parse(gpBlocked.content[0].text).code).toBe("GIT_BLOCKED");
+
+      const emptyProj = await call(15, "read_file", { path: "other.txt", project: "" });
       expect(JSON.parse(emptyProj.content[0].text).code).toBe("PROJECT_NOT_FOUND");
     } finally {
       await bridge.close();

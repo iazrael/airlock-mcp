@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { createFile, editFile, editFiles, listDir, readFile, searchText, type FsContext } from "./tools/fsTools.js";
-import { gitRead, gitWrite } from "./tools/gitTools.js";
+import { DEFAULT_PUSH_PREFIXES, gitPush, gitRead, gitWrite, validatePushPrefixes } from "./tools/gitTools.js";
 import { JobManager } from "./jobs/jobManager.js";
 import { BridgeError } from "./security/pathGuard.js";
 
@@ -9,7 +9,9 @@ export interface McpDeps {
   root: string; // WORKSPACE_ROOT；在 roots 里以保留别名 "default" 暴露
   roots: Record<string, string>; // 命名项目 → 绝对路径（已 realpath），含 "default" 别名
   jobs: JobManager;
+  pushPrefixes?: string[];
   backupDir?: string;
+  icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }>;
 }
 
 async function wrap(fn: () => unknown | Promise<unknown>) {
@@ -25,7 +27,12 @@ async function wrap(fn: () => unknown | Promise<unknown>) {
 }
 
 export function createMcpServer(deps: McpDeps): McpServer {
-  const server = new McpServer({ name: "airlock", title: "Airlock", version: "0.2.0" });
+  const server = new McpServer({
+    name: "airlock",
+    title: "Airlock",
+    version: "0.2.0",
+    ...(deps.icons?.length ? { icons: deps.icons } : {}),
+  });
 
   const rootFor = (project: string): string => {
     const r = deps.roots[project];
@@ -38,10 +45,14 @@ export function createMcpServer(deps: McpDeps): McpServer {
     project: z.string().describe('Workspace name from list_projects (required; use "default" for the primary workspace).'),
   };
 
+  const pushPrefixes = deps.pushPrefixes ?? DEFAULT_PUSH_PREFIXES;
+  validatePushPrefixes(pushPrefixes);
+  const pushPrefixList = pushPrefixes.join("|");
+
   // MCP annotations: unset hints default to destructiveHint:true, which makes hosts like
   // Gemini re-confirm every call even after "always allow".
   const RO = { readOnlyHint: true, destructiveHint: false } as const;
-  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_* backs up first; create_file refuses existing paths
+  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_* backs up first; create_file refuses existing paths; git_push is prefix-whitelisted & non-force
   // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —
   // per-call consent there is the intended gate for arbitrary execution and git writes.
 
@@ -170,7 +181,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("git_write", {
     description:
       "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
-      "Supports worktree_add, worktree_remove, add, and commit. No push/remote/fetch/pull/config (use job_start for sanctioned git push).",
+      "Supports worktree_add, worktree_remove, add, and commit. No push/remote/fetch/pull/config (use git_push for sanctioned git push).",
     inputSchema: {
       ...projectParam,
       action: z.enum(["worktree_add", "worktree_remove", "add", "commit"]).describe("Write git operation to run."),
@@ -182,12 +193,26 @@ export function createMcpServer(deps: McpDeps): McpServer {
     },
   }, (a) => wrap(() => gitWrite(rootFor(a.project), a)));
 
+  server.registerTool("git_push", {
+    annotations: REVERSIBLE_WRITE,
+    description:
+      "Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled, output redacted). " +
+      `Allowed branch prefixes: ${pushPrefixList}. Prefer this over job_start for pushing branches.`,
+    inputSchema: {
+      ...projectParam,
+      branch: z.string().describe(`Branch name to push to origin (must match "<prefix>/<name>", allowed prefixes: ${pushPrefixList}; no "..", no refspecs, no flags).`),
+      cwd: z.string().optional().describe('Workspace-relative directory or worktree path (default "."; e.g. ".worktrees/bot-memory").'),
+      set_upstream: z.boolean().optional().describe("Set upstream tracking reference (-u / --set-upstream; default false)."),
+      timeout_seconds: z.number().int().min(1).max(120).optional().describe("Maximum push runtime in seconds, 1..120 (default 60)."),
+    },
+  }, (a) => wrap(() => gitPush(rootFor(a.project), a, pushPrefixes)));
+
   server.registerTool("job_start", {
     description:
       "Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
       "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ with HOME and TMPDIR redirected to a private temp dir " +
       "(exception: sanctioned git push keeps real HOME for ssh keys). " +
-      'git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, only "push origin <prefix>/<name>" is allowed (default prefixes: wt|feat|fix|docs|chore|refactor|perf|test). ' +
+      `git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, prefer git_push (only "push origin <prefix>/<name>" is allowed; prefixes: ${pushPrefixList}). ` +
       'gh allows only "pr create/view/list/diff/checks" (GH_TOKEN injected from bridge .env; pr create blocks -F/-T/--template/--attach/--body-file/--recover). ' +
       "rg/grep block --hidden/--no-ignore/-u/-. Pass wait_seconds (1..25) for short commands to get exit_code and log_tail in one round-trip.",
     inputSchema: {

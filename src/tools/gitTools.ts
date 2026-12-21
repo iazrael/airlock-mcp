@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -8,11 +8,44 @@ import { redactText } from "../security/credentialPrivacy.js";
 const run = promisify(execFile);
 
 const MAX_GIT_OUTPUT_CHARS = 200 * 1024;
+const MAX_GIT_BUFFER_BYTES = 4 * 1024 * 1024;
 const BLOCKED_WORDS = new Set(["push", "remote", "fetch", "pull", "config", "-c", "--no-index", "--contents"]);
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
+// pushable branch prefixes: git_write worktree_add creates wt/<name>, plus the conventional
+// working prefixes; overridable via GIT_PUSH_PREFIXES in the bridge .env.
+// main/master/release and prefix-less branches always stay blocked.
+export const DEFAULT_PUSH_PREFIXES = ["wt", "feat", "fix", "docs", "chore", "refactor", "perf", "test"];
+const PREFIX_SHAPE = /^[a-z0-9][a-z0-9-]*$/;
+const BRANCH_TAIL = "[A-Za-z0-9][A-Za-z0-9._-]*";
+const DEFAULT_PUSH_TIMEOUT_S = 60;
+const MAX_PUSH_TIMEOUT_S = 120;
+
+export function validatePushPrefixes(pushPrefixes: string[]): void {
+  if (!pushPrefixes.length || !pushPrefixes.every((p) => PREFIX_SHAPE.test(p))) {
+    throw new BridgeError("COMMAND_INVALID", "push prefixes must be non-empty [a-z0-9-] tokens (GIT_PUSH_PREFIXES)");
+  }
+}
+
+export function validatePushBranch(branch: string, pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES): void {
+  validatePushPrefixes(pushPrefixes);
+  const re = new RegExp(`^(?:${pushPrefixes.join("|")})/${BRANCH_TAIL}$`);
+  if (typeof branch !== "string" || !re.test(branch) || branch.includes("..")) {
+    throw new BridgeError(
+      "GIT_BLOCKED",
+      `git push only allows branch "<prefix>/<name>" (prefixes: ${pushPrefixes.join("|")}; no "..", no refspecs, no flags)`,
+    );
+  }
+}
 
 export type GitReadAction = "status" | "diff" | "log" | "show" | "worktree_list";
 export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commit";
+
+export interface GitPushInput {
+  branch: string;
+  cwd?: string;
+  set_upstream?: boolean;
+  timeout_seconds?: number;
+}
 
 export interface GitReadInput {
   action: GitReadAction;
@@ -45,28 +78,142 @@ function guardWord(value: string, what: string): void {
   }
 }
 
-async function git(cwd: string, args: string[], extraEnv: Record<string, string> = {}) {
+function formatGitOutput(stdout: string, stderr: string) {
+  let out = redactText(stdout);
+  let err = redactText(stderr);
+  let truncated = false;
+  if (out.length > MAX_GIT_OUTPUT_CHARS) {
+    out = out.slice(0, MAX_GIT_OUTPUT_CHARS);
+    truncated = true;
+  }
+  if (err.length > MAX_GIT_OUTPUT_CHARS) {
+    err = err.slice(0, MAX_GIT_OUTPUT_CHARS);
+    truncated = true;
+  }
+  return { stdout: out, stderr: err, ...(truncated ? { truncated: true } : {}) };
+}
+
+function formatGitErrorDetail(raw: string): string {
+  const redacted = redactText(raw.trim());
+  if (redacted.length > MAX_GIT_OUTPUT_CHARS) {
+    return `${redacted.slice(0, MAX_GIT_OUTPUT_CHARS)}...(truncated)`;
+  }
+  return redacted || "git command failed";
+}
+
+function killProcessGroup(pid: number, sig: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, sig);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ESRCH") return;
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // already exited
+    }
+  }
+}
+
+function runGitWithTimeout(cwd: string, args: string[], env: Record<string, string>, timeoutMs: number) {
+  return new Promise<{ stdout: string; stderr: string; truncated?: boolean }>((resolve, reject) => {
+    const child = spawn("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+      cwd,
+      env,
+      detached: true,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let timedOut = false;
+    let bufferExceeded = false;
+    let settled = false;
+    let killEscalation: NodeJS.Timeout | undefined;
+
+    const killAll = () => {
+      if (child.pid === undefined) return;
+      killProcessGroup(child.pid, "SIGTERM");
+      killEscalation = setTimeout(() => {
+        if (child.pid !== undefined) killProcessGroup(child.pid, "SIGKILL");
+      }, 2000);
+      killEscalation.unref();
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killAll();
+    }, timeoutMs);
+    timer.unref();
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
+    };
+
+    const collect = (chunks: Buffer[], buf: Buffer, isErr: boolean) => {
+      const next = (isErr ? errBytes : outBytes) + buf.length;
+      if (next > MAX_GIT_BUFFER_BYTES) {
+        if (!bufferExceeded) {
+          bufferExceeded = true;
+          killAll();
+        }
+        return;
+      }
+      if (isErr) errBytes = next;
+      else outBytes = next;
+      chunks.push(buf);
+    };
+
+    child.stdout!.on("data", (b: Buffer) => collect(outChunks, b, false));
+    child.stderr!.on("data", (b: Buffer) => collect(errChunks, b, true));
+
+    child.on("error", (e) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new BridgeError("GIT_FAILED", formatGitErrorDetail(e.message)));
+    });
+
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(outChunks).toString("utf8");
+      const stderr = Buffer.concat(errChunks).toString("utf8");
+      if (timedOut) {
+        reject(new BridgeError("GIT_TIMEOUT", `git command timed out after ${Math.round(timeoutMs / 1000)}s`));
+        return;
+      }
+      if (bufferExceeded) {
+        reject(new BridgeError("GIT_FAILED", "git output exceeded maxBuffer"));
+        return;
+      }
+      if (code !== 0) {
+        reject(new BridgeError("GIT_FAILED", formatGitErrorDetail(stderr || stdout || `git exited with code ${code}`)));
+        return;
+      }
+      resolve(formatGitOutput(stdout, stderr));
+    });
+  });
+}
+
+async function git(cwd: string, args: string[], extraEnv: Record<string, string> = {}, timeoutMs?: number) {
   const env = cleanGitEnv(extraEnv);
+  if (timeoutMs !== undefined) {
+    return runGitWithTimeout(cwd, args, env, timeoutMs);
+  }
   try {
     const { stdout, stderr } = await run("git", ["-c", "core.hooksPath=/dev/null", ...args], {
-      cwd, env, maxBuffer: 4 * 1024 * 1024,
+      cwd,
+      env,
+      maxBuffer: MAX_GIT_BUFFER_BYTES,
     });
-    let out = redactText(stdout);
-    let err = redactText(stderr);
-    let truncated = false;
-    if (out.length > MAX_GIT_OUTPUT_CHARS) {
-      out = out.slice(0, MAX_GIT_OUTPUT_CHARS);
-      truncated = true;
-    }
-    if (err.length > MAX_GIT_OUTPUT_CHARS) {
-      err = err.slice(0, MAX_GIT_OUTPUT_CHARS);
-      truncated = true;
-    }
-    return { stdout: out, stderr: err, ...(truncated ? { truncated: true } : {}) };
+    return formatGitOutput(stdout, stderr);
   } catch (e) {
     const err = e as { stdout?: string; stderr?: string; message: string };
-    const detail = redactText((err.stderr || err.stdout || err.message).trim());
-    throw new BridgeError("GIT_FAILED", detail || "git command failed");
+    throw new BridgeError("GIT_FAILED", formatGitErrorDetail(err.stderr || err.stdout || err.message));
   }
 }
 
@@ -218,4 +365,20 @@ export async function gitWrite(root: string, input: GitWriteInput) {
       return git(dir, ["commit", "-m", input.message], ident);
     }
   }
+}
+
+export async function gitPush(
+  root: string,
+  input: GitPushInput,
+  pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES,
+) {
+  validatePushBranch(input.branch, pushPrefixes);
+  const realRoot = fs.realpathSync.native(root);
+  const dir = resolveExistingDir(realRoot, input.cwd, true);
+  const ceiling = path.dirname(realRoot);
+  const extraEnv: Record<string, string> = ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
+  const timeoutS = Math.min(Math.max(input.timeout_seconds ?? DEFAULT_PUSH_TIMEOUT_S, 1), MAX_PUSH_TIMEOUT_S);
+  const refspec = `refs/heads/${input.branch}:refs/heads/${input.branch}`;
+  const args = ["push", ...(input.set_upstream ? ["-u"] : []), "origin", refspec];
+  return git(dir, args, extraEnv, timeoutS * 1000);
 }

@@ -4,6 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { BridgeError, resolveSafe } from "../security/pathGuard.js";
 import { StreamRedactor } from "../security/credentialPrivacy.js";
+import { DEFAULT_PUSH_PREFIXES, validatePushBranch, validatePushPrefixes } from "../tools/gitTools.js";
+
+export { DEFAULT_PUSH_PREFIXES };
 
 const MAX_CONCURRENT = 3;
 const MAX_LOG_BYTES = 32 * 1024 * 1024;
@@ -26,12 +29,6 @@ const BLOCKED_BINARIES = new Set([
 const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
 // gh carries the account's GitHub privileges; only PR flow is sanctioned
 const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks"]);
-// pushable branch prefixes: git_write worktree_add creates wt/<name>, plus the conventional
-// working prefixes; overridable via GIT_PUSH_PREFIXES in the bridge .env.
-// main/master/release and prefix-less branches always stay blocked.
-export const DEFAULT_PUSH_PREFIXES = ["wt", "feat", "fix", "docs", "chore", "refactor", "perf", "test"];
-const PREFIX_SHAPE = /^[a-z0-9][a-z0-9-]*$/;
-const BRANCH_TAIL = "[A-Za-z0-9][A-Za-z0-9._-]*";
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
@@ -139,9 +136,16 @@ export function validateCommand(command: string, args: string[], pushPrefixes: s
       throw new BridgeError("COMMAND_BLOCKED", "git global flags before subcommand are not allowed; pass the subcommand first and use cwd to target a directory");
     }
     if (args[0] === "push") {
-      const branch = new RegExp(`^(?:${pushPrefixes.join("|")})/${BRANCH_TAIL}$`);
-      if (args.length !== 3 || args[1] !== "origin" || !branch.test(args[2]) || args[2].includes("..")) {
+      if (args.length !== 3 || args[1] !== "origin") {
         throw new BridgeError("COMMAND_BLOCKED", `git push only allows "push origin <prefix>/<name>" (prefixes: ${pushPrefixes.join("|")}; no flags, origin only)`);
+      }
+      try {
+        validatePushBranch(args[2], pushPrefixes);
+      } catch (e) {
+        if (e instanceof BridgeError && e.code === "GIT_BLOCKED") {
+          throw new BridgeError("COMMAND_BLOCKED", `git push only allows "push origin <prefix>/<name>" (prefixes: ${pushPrefixes.join("|")}; no flags, origin only)`);
+        }
+        throw e;
       }
       return { keepHome: true, gh: false, git: true };
     }
@@ -184,9 +188,7 @@ export class JobManager {
     private pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES,
     private tempRoot = "/tmp",
   ) {
-    if (!pushPrefixes.length || !pushPrefixes.every((p) => PREFIX_SHAPE.test(p))) {
-      throw new BridgeError("COMMAND_INVALID", "push prefixes must be non-empty [a-z0-9-] tokens (GIT_PUSH_PREFIXES)");
-    }
+    validatePushPrefixes(pushPrefixes);
   }
 
   async start(input: {
