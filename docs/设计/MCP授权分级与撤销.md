@@ -160,4 +160,5 @@ flowchart LR
 
 - Phase 1 已实现：`Grant` 生命周期、30 分钟临时 / 30 天闲置 / 90 天最长上限、`grant_types` 与 `scope` 交集校验、同意页默认不勾选「记住此连接」、会话绑定与 `admin.sock` 即时撤销、本机 CLI（`grants list/show/revoke`、`clients list`、`audit`）及 `audit.log` 增强。
 - `register()` 省略 `grant_types` 时已按 RFC 7591 默认为 `["authorization_code"]`；旧版已落盘的客户端记录在加载时保留兼容 `["authorization_code", "refresh_token"]`。
+- **Gemini 线上实测结果（2026-12-22）**：Gemini 注册时声明 `grant_types: ["authorization_code", "refresh_token"]`、`authMethod: "client_secret_post"`、`client_name: "Google"` 且省略 `scope`，随后在 `/oauth/authorize` 请求 `bridge:mcp offline_access`。已修复注册省略 `scope` 时的默认范围，实测完成首次授权（勾选记住此连接）、`initialize` / `tools/list` 调用及免重启 `grants revoke`（即时关闭 2 个活跃会话并写入完整审计链路）。
 - Phase 2 待后续单独设计部署入口身份校验后再接入。

@@ -1361,6 +1361,19 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
     expect(unapproved.token?.refresh_token).toBeUndefined();
     expect(unapproved.token?.scope).toBe("bridge:mcp");
 
+    // 客户端支持 refresh_token 但注册时省略 scope（如 Gemini）：允许在 authorize 请求 offline_access，但不勾选仍为临时授权
+    const omittedScopeRefreshClient = await register("client_secret_post", {
+      grant_types: ["authorization_code", "refresh_token"],
+    });
+    expect(omittedScopeRefreshClient.scope).toBe("bridge:mcp offline_access");
+    const omittedScopeUnapproved = await runOAuthFlow(origin, omittedScopeRefreshClient, {
+      scope: "bridge:mcp offline_access",
+      remember: false,
+    });
+    expect(omittedScopeUnapproved.status).toBe(200);
+    expect(omittedScopeUnapproved.token?.refresh_token).toBeUndefined();
+    expect(omittedScopeUnapproved.token?.scope).toBe("bridge:mcp");
+
     // 客户端支持 refresh_token 但未请求 offline_access，经同意页勾选 remember：可续期且资源 scope 不变
     const bridgeOnlyRefreshClient = await register("client_secret_post", {
       grant_types: ["authorization_code", "refresh_token"],

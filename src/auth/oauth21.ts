@@ -379,8 +379,8 @@ export class OAuthServer {
     };
   }
 
-  private normScope(scope: unknown, allowed: readonly string[] = SUPPORTED_SCOPES): string {
-    const wanted = typeof scope === "string" && scope.trim() ? scope.trim().split(/\s+/) : [DEFAULT_SCOPE];
+  private normScope(scope: unknown, allowed: readonly string[] = SUPPORTED_SCOPES, fallback: string = DEFAULT_SCOPE): string {
+    const wanted = typeof scope === "string" && scope.trim() ? scope.trim().split(/\s+/) : fallback.split(/\s+/);
     if (!wanted.every((s) => SUPPORTED_SCOPES.includes(s as (typeof SUPPORTED_SCOPES)[number]) && allowed.includes(s))) {
       throw oerr(400, "invalid_scope");
     }
@@ -411,7 +411,8 @@ export class OAuthServer {
     const method = (body.token_endpoint_auth_method ?? "client_secret_post") as Client["authMethod"];
     if (!["client_secret_post", "client_secret_basic", "none"].includes(method)) throw oerr(400, "invalid_client_metadata");
     const grantTypes = this.normGrantTypes(body.grant_types);
-    const scope = this.normScope(body.scope);
+    const defaultClientScope = grantTypes.includes("refresh_token") ? SUPPORTED_SCOPES.join(" ") : DEFAULT_SCOPE;
+    const scope = this.normScope(body.scope, SUPPORTED_SCOPES, defaultClientScope);
     const clientName = typeof body.client_name === "string" ? body.client_name.trim().slice(0, 200) || undefined : undefined;
     const client: Client = {
       clientId: b64u(),
