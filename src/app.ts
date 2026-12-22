@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { OAuthServer } from "./auth/oauth21.js";
+import { OAuthServer, type OAuthAuditEvent } from "./auth/oauth21.js";
 import { DEFAULT_PUSH_PREFIXES, JobManager } from "./jobs/jobManager.js";
 import { createMcpServer } from "./mcpServer.js";
 import { pruneBackups } from "./tools/fsTools.js";
@@ -19,11 +19,15 @@ export interface BridgeConfig {
   publicBaseUrl: string;
   pathSecret: string;
   dataDir: string;
+  /** 本机管理 Unix socket 路径（默认 <dataDir>/admin.sock） */
+  adminSocketPath?: string;
   backupDir?: string;
   /** 任务临时目录根路径（默认 /tmp；测试可注入隔离目录） */
   jobTempRoot?: string;
   /** 任务 HOME 根路径，测试可注入隔离目录。 */
   jobHomeRoot?: string;
+  /** 可控时钟（测试用，默认 Date.now） */
+  now?: () => number;
   host?: string;
   port: number;
 }
@@ -53,6 +57,38 @@ const STATIC_ASSETS: Record<"favicon" | "icon128" | "icon64", StaticAsset> = {
 interface SessionEntry {
   transport: StreamableHTTPServerTransport;
   lastSeen: number;
+  grantId?: string;
+  clientId: string;
+}
+
+function readAuditEntries(auditLogPath: string, opts: { grant?: string; client?: string; limit: number }): Record<string, unknown>[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(auditLogPath, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+  const out: Record<string, unknown>[] = [];
+  for (let i = lines.length - 1; i >= 0 && out.length < opts.limit; i--) {
+    try {
+      const rec = JSON.parse(lines[i]) as Record<string, unknown>;
+      if (opts.grant) {
+        const g = typeof rec.grantId === "string" ? rec.grantId : "";
+        if (g !== opts.grant && !g.startsWith(opts.grant)) continue;
+      }
+      if (opts.client) {
+        const c = typeof rec.client === "string" ? rec.client : "";
+        const cid = typeof rec.clientId === "string" ? rec.clientId : "";
+        if (c !== opts.client && !cid.startsWith(opts.client)) continue;
+      }
+      out.push(rec);
+    } catch {
+      // 跳过单条损坏日志行
+    }
+  }
+  return out.reverse();
 }
 
 export function createBridge(cfg: BridgeConfig) {
@@ -67,35 +103,82 @@ export function createBridge(cfg: BridgeConfig) {
   // 保留别名 "default" → WORKSPACE_ROOT：project 必选后，未命名的默认工作区也永远有一个可寻址入口
   if (!roots["default"]) roots["default"] = root;
   const baseUrl = cfg.publicBaseUrl.replace(/\/+$/, "");
-  const oauth = new OAuthServer({ baseUrl, pathSecret: cfg.pathSecret, storePath: path.join(cfg.dataDir, "oauth_store.json") });
+  const now = cfg.now ?? Date.now;
   fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
-  // 审计日志（JSONL）：谁(clientName/clientId 前 8 位)、何时、调了什么 JSON-RPC method / 工具 / 项目；
-  // 字段一律截 200 字符，客户端可控值经 JSON.stringify 转义，不会破坏单行格式
+  fs.chmodSync(cfg.dataDir, 0o700);
+
+  // 审计日志（JSONL）：记录 MCP 调用与 OAuth 生命周期事件；
+  // 字符串字段截 200 字符，客户端可控值经 JSON.stringify 转义，绝不记录 token / secret / code
   const auditLogPath = path.join(cfg.dataDir, "audit.log");
-  const writeAudit = (clientId: string, method: string, tool?: string, project?: string) => {
-    const line = JSON.stringify({
-      ts: new Date().toISOString(),
-      client: oauth.clientLabel(clientId),
-      method,
-      ...(tool ? { tool } : {}),
-      ...(project ? { project } : {}),
-    });
+  const appendAudit = (entry: Record<string, unknown>) => {
+    const line = JSON.stringify({ ts: new Date(now()).toISOString(), ...entry });
     fs.appendFile(auditLogPath, line + "\n", { mode: 0o600 }, (e) => {
       if (e) console.error("audit log error:", e);
     });
   };
-  const auditRpc = (clientId: string, msg: Record<string, unknown>) => {
+  const writeOAuthAudit = (ev: OAuthAuditEvent) => {
+    if (ev.event === "oauth.register") {
+      appendAudit({
+        event: ev.event,
+        clientId: ev.clientId.slice(0, 200),
+        client: ev.client.slice(0, 200),
+        redirectUris: ev.redirectUris.map((u) => u.slice(0, 200)),
+        grantTypes: ev.grantTypes,
+      });
+    } else if (ev.event === "oauth.grant_created") {
+      appendAudit({
+        event: ev.event,
+        grantId: ev.grantId.slice(0, 200),
+        clientId: ev.clientId.slice(0, 200),
+        client: ev.client.slice(0, 200),
+        mode: ev.mode,
+        ...(ev.approvedBy ? { approvedBy: ev.approvedBy } : {}),
+        scope: ev.scope.slice(0, 200),
+        maxExpiresAt: ev.maxExpiresAt,
+      });
+    } else if (ev.event === "oauth.token_refreshed") {
+      appendAudit({
+        event: ev.event,
+        grantId: ev.grantId.slice(0, 200),
+        clientId: ev.clientId.slice(0, 200),
+        client: ev.client.slice(0, 200),
+        idleExpiresAt: ev.idleExpiresAt,
+      });
+    }
+  };
+
+  const oauth = new OAuthServer({
+    baseUrl,
+    pathSecret: cfg.pathSecret,
+    storePath: path.join(cfg.dataDir, "oauth_store.json"),
+    now,
+    onAudit: writeOAuthAudit,
+  });
+
+  const writeAudit = (clientId: string, method: string, opts: { grantId?: string; sessionId?: string; tool?: string; project?: string }) => {
+    appendAudit({
+      clientId: clientId.slice(0, 200),
+      client: oauth.clientLabel(clientId).slice(0, 200),
+      ...(opts.grantId ? { grantId: opts.grantId.slice(0, 200) } : {}),
+      ...(opts.sessionId ? { sessionId: opts.sessionId.slice(0, 8) } : {}),
+      method,
+      ...(opts.tool ? { tool: opts.tool } : {}),
+      ...(opts.project ? { project: opts.project } : {}),
+    });
+  };
+  const auditRpc = (clientId: string, grantId: string | undefined, sessionId: string | undefined, msg: Record<string, unknown>) => {
     const method = msg.method;
     if (typeof method !== "string") return;
     const p = typeof msg.params === "object" && msg.params !== null ? (msg.params as Record<string, unknown>) : {};
     const tool = method === "tools/call" && typeof p.name === "string" ? p.name.slice(0, 200) : undefined;
     const args = typeof p.arguments === "object" && p.arguments !== null ? (p.arguments as Record<string, unknown>) : {};
     const project = typeof args.project === "string" ? args.project.slice(0, 200) : undefined;
-    writeAudit(clientId, method.slice(0, 200), tool, project);
+    writeAudit(clientId, method.slice(0, 200), { grantId, sessionId, tool, project });
   };
   const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
   const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot, cfg.jobHomeRoot);
   const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
+  const adminSocketPath = cfg.adminSocketPath ?? path.join(cfg.dataDir, "admin.sock");
   const serverIcons = [
     { src: `${baseUrl}/${cfg.pathSecret}/icon.png?v=${STATIC_ASSETS.icon128.hash}`, mimeType: "image/png", sizes: ["128x128"] },
     { src: `${baseUrl}/${cfg.pathSecret}/icon-64.png?v=${STATIC_ASSETS.icon64.hash}`, mimeType: "image/png", sizes: ["64x64"] },
@@ -106,6 +189,39 @@ export function createBridge(cfg: BridgeConfig) {
     [`/${cfg.pathSecret}/icon-64.png`, STATIC_ASSETS.icon64],
   ]);
   const sessions = new Map<string, SessionEntry>();
+
+  const countActiveSessions = (grantId: string): number => {
+    let n = 0;
+    for (const s of sessions.values()) if (s.grantId === grantId) n++;
+    return n;
+  };
+
+  async function revokeGrant(grantId: string, actor = "local_admin") {
+    const result = oauth.revokeGrant(grantId);
+    let closedSessions = 0;
+    if (result.revoked || result.alreadyRevoked) {
+      const toClose: Array<[string, SessionEntry]> = [];
+      for (const [sid, entry] of sessions) {
+        if (entry.grantId === grantId) toClose.push([sid, entry]);
+      }
+      for (const [sid, entry] of toClose) {
+        sessions.delete(sid);
+        closedSessions++;
+        await entry.transport.close().catch(() => undefined);
+      }
+    }
+    if (result.revoked && result.grant) {
+      appendAudit({
+        event: "oauth.grant_revoked",
+        grantId: result.grant.grantId.slice(0, 200),
+        clientId: result.grant.clientId.slice(0, 200),
+        client: result.grant.clientLabel.slice(0, 200),
+        actor,
+        closedSessions,
+      });
+    }
+    return { ...result, closedSessions };
+  }
 
   const runHousekeeping = () => {
     try {
@@ -119,7 +235,7 @@ export function createBridge(cfg: BridgeConfig) {
 
   const sweep = setInterval(() => {
     for (const [id, s] of sessions) {
-      if (Date.now() - s.lastSeen > SESSION_TTL_MS) {
+      if (now() - s.lastSeen > SESSION_TTL_MS) {
         sessions.delete(id);
         void s.transport.close();
       }
@@ -156,7 +272,14 @@ export function createBridge(cfg: BridgeConfig) {
       return;
     }
     const sid = req.headers["mcp-session-id"];
-    const entry = typeof sid === "string" ? sessions.get(sid) : undefined;
+    const sidStr = typeof sid === "string" ? sid : undefined;
+    const entry = sidStr ? sessions.get(sidStr) : undefined;
+    // 禁止跨授权复用其他 grant 的 mcp-session-id
+    if (entry && (entry.grantId !== tokenRec.grantId || entry.clientId !== tokenRec.clientId)) {
+      res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
 
     if (req.method === "POST") {
       let body: unknown;
@@ -168,19 +291,25 @@ export function createBridge(cfg: BridgeConfig) {
       // 单对象与 JSON-RPC batch 数组都审：数组逐条记，防整批绕过审计
       if (Array.isArray(body)) {
         for (const m of body) {
-          if (typeof m === "object" && m !== null) auditRpc(tokenRec.clientId, m as Record<string, unknown>);
+          if (typeof m === "object" && m !== null) auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, m as Record<string, unknown>);
         }
       } else if (typeof body === "object" && body !== null) {
-        auditRpc(tokenRec.clientId, body as Record<string, unknown>);
+        auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, body as Record<string, unknown>);
       }
       if (entry) {
-        entry.lastSeen = Date.now();
+        entry.lastSeen = now();
         return entry.transport.handleRequest(req, res, body);
       }
       if (!sid && isInitializeRequest(body)) {
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (id: string) => void sessions.set(id, { transport, lastSeen: Date.now() }),
+          onsessioninitialized: (id: string) => {
+            if (tokenRec.grantId && oauth.getGrant(tokenRec.grantId)?.status !== "active") {
+              void transport.close();
+              return;
+            }
+            sessions.set(id, { transport, lastSeen: now(), grantId: tokenRec.grantId, clientId: tokenRec.clientId });
+          },
         });
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
@@ -193,15 +322,73 @@ export function createBridge(cfg: BridgeConfig) {
     }
 
     if (!entry) return rpcError(res, 400, "Missing or unknown mcp-session-id");
-    entry.lastSeen = Date.now();
+    entry.lastSeen = now();
     if (req.method === "GET") return entry.transport.handleRequest(req, res);
     if (req.method === "DELETE") {
       await entry.transport.handleRequest(req, res);
-      sessions.delete(sid as string);
+      sessions.delete(sidStr!);
       return;
     }
     res.writeHead(405).end();
   }
+
+  const adminJson = (res: http.ServerResponse, status: number, body: unknown) => {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  };
+
+  // 本机管理员 Unix Domain Socket 服务：仅宿主机当前用户可访问，不暴露到 TCP 或公网隧道
+  const adminServer = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const p = url.pathname;
+      if (req.method === "GET" && p === "/grants") {
+        const includeInactive = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+        const grants = oauth.listGrants({ includeInactive }).map((g) => ({
+          ...g,
+          activeSessions: countActiveSessions(g.grantId),
+        }));
+        return adminJson(res, 200, { grants });
+      }
+      const safeDecode = (raw: string): string | null => {
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          return null;
+        }
+      };
+      const grantShowMatch = req.method === "GET" ? /^\/grants\/([^/]+)$/.exec(p) : null;
+      if (grantShowMatch) {
+        const grantId = safeDecode(grantShowMatch[1]);
+        if (grantId === null) return adminJson(res, 400, { error: "invalid_request" });
+        const grant = oauth.getGrant(grantId);
+        if (!grant) return adminJson(res, 404, { error: "grant_not_found" });
+        return adminJson(res, 200, { grant: { ...grant, activeSessions: countActiveSessions(grant.grantId) } });
+      }
+      const grantRevokeMatch = req.method === "POST" ? /^\/grants\/([^/]+)\/revoke$/.exec(p) : null;
+      if (grantRevokeMatch) {
+        const grantId = safeDecode(grantRevokeMatch[1]);
+        if (grantId === null) return adminJson(res, 400, { error: "invalid_request" });
+        const result = await revokeGrant(grantId, "local_admin");
+        if (!result.grant) return adminJson(res, 404, { error: "grant_not_found" });
+        return adminJson(res, 200, result);
+      }
+      if (req.method === "GET" && p === "/clients") {
+        return adminJson(res, 200, { clients: oauth.listClients() });
+      }
+      if (req.method === "GET" && p === "/audit") {
+        const rawLimit = Number(url.searchParams.get("limit") ?? "50");
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 50;
+        const grant = url.searchParams.get("grant") || undefined;
+        const client = url.searchParams.get("client") || undefined;
+        return adminJson(res, 200, { entries: readAuditEntries(auditLogPath, { grant, client, limit }) });
+      }
+      return adminJson(res, 404, { error: "not_found" });
+    } catch (e) {
+      console.error("admin request error:", e);
+      if (!res.headersSent) adminJson(res, 500, { error: "server_error" });
+    }
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -231,17 +418,61 @@ export function createBridge(cfg: BridgeConfig) {
     }
   });
 
+  const cleanupSocket = () => {
+    try {
+      fs.unlinkSync(adminSocketPath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    }
+  };
+
   return {
     server,
+    adminServer,
+    adminSocketPath,
     oauth,
     jobs,
-    listen: () => new Promise<void>((r) => server.listen(cfg.port, cfg.host ?? "127.0.0.1", r)),
+    revokeGrant,
+    listen: async () => {
+      // 先绑定 HTTP 端口：若端口已被健康实例占用，不碰其 admin.sock
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(cfg.port, cfg.host ?? "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+      try {
+        fs.mkdirSync(path.dirname(adminSocketPath), { recursive: true, mode: 0o700 });
+        cleanupSocket();
+        await new Promise<void>((resolve, reject) => {
+          adminServer.once("error", reject);
+          adminServer.listen(adminSocketPath, () => {
+            adminServer.off("error", reject);
+            try {
+              fs.chmodSync(adminSocketPath, 0o600);
+              resolve();
+            } catch (err) {
+              reject(err);
+            }
+          });
+        });
+      } catch (err) {
+        await new Promise<void>((r) => server.close(() => r()));
+        if (adminServer.listening) await new Promise<void>((r) => adminServer.close(() => r()));
+        cleanupSocket();
+        throw err;
+      }
+    },
     close: async () => {
       clearInterval(sweep);
       clearInterval(housekeeping);
       await jobs.stopAll();
       for (const s of sessions.values()) await s.transport.close();
+      sessions.clear();
       await new Promise<void>((r) => server.close(() => r()));
+      await new Promise<void>((r) => adminServer.close(() => r()));
+      cleanupSocket();
     },
   };
 }

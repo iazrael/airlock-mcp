@@ -4,7 +4,7 @@
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
-> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 55 条 Vitest 安全与端到端验收用例。
+> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 65 条 Vitest 安全与端到端验收用例。
 
 ## 使用效果
 
@@ -18,7 +18,7 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 
 ## 核心能力
 
-- **隐蔽前缀 + OAuth 2.1**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。
+- **隐蔽前缀 + OAuth 2.1 分级授权与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。默认仅本次使用（30 分钟），支持在同意页显式开启后台续期（闲置 30 天 / 最长 90 天上限），并可通过本机 CLI（`npm run airlock -- grants list / revoke <grantId>`、`clients list`、`audit`）免重启查看或单独断开连接。
 - **多工作区路由**：通过 `WORKSPACE_ROOT`（保留别名 `default`）和 `WORKSPACE_ROOTS` 隔离暴露多个本地项目；每个路径工具必选 `project`，未知项目直接报错。
 - **15 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
 

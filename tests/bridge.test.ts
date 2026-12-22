@@ -12,6 +12,7 @@ import { createFile, editFiles, listDir, pruneBackups, readFiles, searchText } f
 import { gitPush, gitRead, gitWrite } from "../src/tools/gitTools.js";
 import { JobManager, jobEnv, validateCommand } from "../src/jobs/jobManager.js";
 import { createBridge } from "../src/app.js";
+import { runCli } from "../scripts/airlock.js";
 
 const BASE = "https://bridge.example.com";
 const S = "0123456789abcdef0123456789abcdef";
@@ -41,30 +42,38 @@ const form = (o: Record<string, string>) => new URLSearchParams(o).toString();
 const postForm = (p: string, o: Record<string, string>, headers: Record<string, string> = {}) =>
   fetch(origin + p, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers }, body: form(o) });
 
-async function register(method = "client_secret_post") {
+async function register(
+  method = "client_secret_post",
+  extra: { grant_types?: string[]; scope?: string; client_name?: string } = {
+    grant_types: ["authorization_code", "refresh_token"],
+    scope: "bridge:mcp offline_access",
+  },
+) {
   const r = await fetch(origin + P + "/oauth/register", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: method, scope: "bridge:mcp offline_access" }),
+    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: method, ...extra }),
   });
   expect(r.status).toBe(201);
-  return (await r.json()) as { client_id: string; client_secret?: string };
+  return (await r.json()) as { client_id: string; client_secret?: string; grant_types: string[]; scope: string; client_name?: string };
 }
 
-async function getCode(clientId: string, verifier: string): Promise<string> {
+async function getCode(clientId: string, verifier: string, opts: { scope?: string; remember?: boolean } = {}): Promise<string> {
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const q = new URLSearchParams({
-    response_type: "code", client_id: clientId, redirect_uri: REDIRECT, scope: "bridge:mcp offline_access",
+    response_type: "code", client_id: clientId, redirect_uri: REDIRECT,
+    ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
     code_challenge: challenge, code_challenge_method: "S256", state: "st1",
   });
   const g = await fetch(`${origin}${P}/oauth/authorize?${q}`);
+  expect(g.status).toBe(200);
   const cookie = g.headers.get("set-cookie")!.split(";")[0];
   const html = await g.text();
   const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
   const p = await fetch(origin + P + "/oauth/authorize", {
     method: "POST", redirect: "manual",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
-    body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve" }),
+    body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve", ...(opts.remember ? { remember: "1" } : {}) }),
   });
   expect(p.status).toBe(302);
   const loc = new URL(p.headers.get("location")!);
@@ -78,14 +87,14 @@ describe("1. OAuth 2.1 client_secret_post + PKCE", () => {
     expect(c.client_secret).toBeTruthy();
     const verifier = "v".repeat(50);
 
-    const code = await getCode(c.client_id, verifier);
+    const code = await getCode(c.client_id, verifier, { scope: "bridge:mcp offline_access", remember: true });
     const ok = await postForm(P + "/oauth/token", {
       grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: verifier,
       client_id: c.client_id, client_secret: c.client_secret!,
     });
     expect(ok.status).toBe(200);
     const body = await ok.json();
-    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 1800 });
+    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 1800, scope: "bridge:mcp" });
     expect(body.access_token && body.refresh_token).toBeTruthy();
 
     const bad = await postForm(P + "/oauth/token", {
@@ -145,7 +154,7 @@ describe("2. refresh_token 120s grace window", () => {
     const c = await register();
     const verifier = "w".repeat(50);
     const r = await postForm(P + "/oauth/token", {
-      grant_type: "authorization_code", code: await getCode(c.client_id, verifier), code_verifier: verifier,
+      grant_type: "authorization_code", code: await getCode(c.client_id, verifier, { remember: true }), code_verifier: verifier,
       client_id: c.client_id, client_secret: c.client_secret!,
     });
     return { c, t: await r.json() };
@@ -1275,4 +1284,418 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
     expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v1"), workspaceRoots: { "bad/name": ws2 } })).toThrow(/workspace root name/);
     expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v2"), workspaceRoots: { ghost: path.join(tmp, "no-such-dir") } })).toThrow();
   });
+});
+
+describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin revocation", () => {
+  const DAY = 24 * 3600 * 1000;
+
+  async function runOAuthFlow(
+    baseOrigin: string,
+    client: { client_id: string; client_secret?: string },
+    opts: { scope?: string; remember?: boolean; verifier?: string } = {},
+  ) {
+    const verifier = opts.verifier ?? "k".repeat(50);
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: REDIRECT,
+      ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+    const g = await fetch(`${baseOrigin}${P}/oauth/authorize?${q}`);
+    const html = await g.text();
+    if (g.status !== 200) return { status: g.status, html };
+    const cookie = g.headers.get("set-cookie")!.split(";")[0];
+    const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+    const p = await fetch(`${baseOrigin}${P}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+      body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve", ...(opts.remember ? { remember: "1" } : {}) }),
+    });
+    expect(p.status).toBe(302);
+    const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
+    const tokRes = await fetch(`${baseOrigin}${P}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: client.client_id,
+        ...(client.client_secret ? { client_secret: client.client_secret } : {}),
+      }),
+    });
+    return { status: tokRes.status, html, token: (await tokRes.json()) as Record<string, unknown> };
+  }
+
+  it("decouples offline consent from offline_access scope and enforces client scope & grant_types", async () => {
+    // 缺省注册：grant_types 仅 authorization_code，scope 仅 bridge:mcp
+    const defaultClient = await register("none", {});
+    expect(defaultClient.grant_types).toEqual(["authorization_code"]);
+    expect(defaultClient.scope).toBe("bridge:mcp");
+
+    // 请求超出客户端允许的 scope（offline_access）返回 invalid_scope
+    const outOfScope = await runOAuthFlow(origin, defaultClient, { scope: "bridge:mcp offline_access" });
+    expect(outOfScope.status).toBe(400);
+    expect(outOfScope.html).toContain("invalid_scope");
+
+    // 不支持 refresh_token 的客户端即使 POST remember=1 也只能临时使用
+    const noRefresh = await runOAuthFlow(origin, defaultClient, { remember: true });
+    expect(noRefresh.status).toBe(200);
+    expect(noRefresh.html).not.toContain('name="remember"');
+    expect(noRefresh.token?.access_token).toBeTruthy();
+    expect(noRefresh.token?.refresh_token).toBeUndefined();
+    expect(noRefresh.token?.scope).toBe("bridge:mcp");
+
+    // 客户端支持 refresh_token 且请求了 offline_access，但未勾选 remember：仍为临时授权
+    const fullClient = await register("client_secret_post", {
+      grant_types: ["authorization_code", "refresh_token"],
+      scope: "bridge:mcp offline_access",
+    });
+    const unapproved = await runOAuthFlow(origin, fullClient, { scope: "bridge:mcp offline_access", remember: false });
+    expect(unapproved.status).toBe(200);
+    expect(unapproved.html).toContain('name="remember"');
+    expect(unapproved.token?.refresh_token).toBeUndefined();
+    expect(unapproved.token?.scope).toBe("bridge:mcp");
+
+    // 客户端支持 refresh_token 但未请求 offline_access，经同意页勾选 remember：可续期且资源 scope 不变
+    const bridgeOnlyRefreshClient = await register("client_secret_post", {
+      grant_types: ["authorization_code", "refresh_token"],
+      scope: "bridge:mcp",
+    });
+    const approved = await runOAuthFlow(origin, bridgeOnlyRefreshClient, { remember: true });
+    expect(approved.status).toBe(200);
+    expect(approved.token?.refresh_token).toBeTruthy();
+    expect(approved.token?.scope).toBe("bridge:mcp");
+  });
+
+  it("enforces ephemeral 30m, 30d idle, 90d max limits across restarts with controllable clock", async () => {
+    let clk = Date.parse("2026-01-01T00:00:00.000Z");
+    const storePath = path.join(tmp, "clock-oauth.json");
+    const startServer = async () => {
+      const o = new OAuthServer({ baseUrl: BASE, pathSecret: S, storePath, now: () => clk });
+      const srv = http.createServer((req, res) => {
+        void o.handle(req, res, new URL(req.url!, "http://x")).then((ok) => {
+          if (!ok) res.writeHead(404).end();
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+      return { o, srv, base, close: () => new Promise<void>((r) => srv.close(() => r())) };
+    };
+
+    let inst = await startServer();
+    try {
+      const reg = (await (await fetch(inst.base + P + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", grant_types: ["authorization_code", "refresh_token"], scope: "bridge:mcp" }),
+      })).json()) as { client_id: string; client_secret: string };
+
+      // 1) 临时连接 30 分钟到期
+      const eph = await runOAuthFlow(inst.base, reg, { remember: false });
+      expect(eph.token?.refresh_token).toBeUndefined();
+      expect(inst.o.verifyAccessToken(String(eph.token!.access_token))).toBeTruthy();
+      clk += 30 * 60 * 1000 + 1;
+      expect(inst.o.verifyAccessToken(String(eph.token!.access_token))).toBeNull();
+
+      // 2) 允许续期：闲置 30 天到期（重启不重置）
+      const idleGrant = await runOAuthFlow(inst.base, reg, { remember: true });
+      const idleRt = String(idleGrant.token!.refresh_token);
+      clk += 20 * DAY;
+      await inst.close();
+      inst = await startServer(); // 模拟重启
+      clk += 11 * DAY; // 总闲置 31 天 > 30 天
+      const idleFail = await fetch(inst.base + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: idleRt, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(idleFail.status).toBe(400);
+      expect((await idleFail.json()).error).toBe("invalid_grant");
+
+      // 3) 持续活跃续期：推进闲置期但不重置 90 天最长上限，且临近上限时截断 expires_in
+      const longGrant = await runOAuthFlow(inst.base, reg, { remember: true });
+      let rt = String(longGrant.token!.refresh_token);
+      for (let step = 0; step < 4; step++) {
+        clk += 20 * DAY; // 20, 40, 60, 80 天
+        const r = await fetch(inst.base + P + "/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form({ grant_type: "refresh_token", refresh_token: rt, client_id: reg.client_id, client_secret: reg.client_secret }),
+        });
+        expect(r.status).toBe(200);
+        const body = (await r.json()) as { refresh_token: string; expires_in: number };
+        expect(body.expires_in).toBe(1800);
+        rt = body.refresh_token;
+      }
+      // 模拟重启后推进到距离 90 天上限只剩 600 秒
+      await inst.close();
+      inst = await startServer();
+      clk += 10 * DAY - 600 * 1000;
+      const nearCap = await fetch(inst.base + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: rt, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(nearCap.status).toBe(200);
+      const nearBody = (await nearCap.json()) as { access_token: string; refresh_token: string; expires_in: number };
+      expect(nearBody.expires_in).toBeLessThanOrEqual(600);
+      expect(inst.o.verifyAccessToken(nearBody.access_token)).toBeTruthy();
+
+      // 超过 90 天绝对上限后，access 与 refresh 全部失效
+      clk += 601 * 1000;
+      expect(inst.o.verifyAccessToken(nearBody.access_token)).toBeNull();
+      const afterCap = await fetch(inst.base + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: nearBody.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(afterCap.status).toBe(400);
+      expect((await afterCap.json()).error).toBe("invalid_grant");
+    } finally {
+      await inst.close();
+    }
+  });
+
+  it("migrates legacy oauth_store.json without losing registration or silently consenting refresh", async () => {
+    const legacyNow = Date.parse("2026-06-01T00:00:00.000Z");
+    const legacyPath = path.join(tmp, "legacy-oauth.json");
+    fs.writeFileSync(legacyPath, JSON.stringify({
+      clients: {
+        "legacy-client": {
+          clientId: "legacy-client",
+          clientSecret: "legacy-secret",
+          redirectUris: [REDIRECT],
+          authMethod: "client_secret_post",
+          scope: "bridge:mcp offline_access",
+          issuedAt: Math.floor(legacyNow / 1000) - 3600,
+          clientName: "LegacyGemini",
+        },
+      },
+      authorizationRequests: {},
+      authCodes: {},
+      accessTokens: {
+        "legacy-at": { clientId: "legacy-client", scope: "bridge:mcp offline_access", resource: `${BASE}${P}/mcp`, expiresAt: legacyNow + 600_000 },
+      },
+      refreshTokens: {
+        "legacy-rt": { clientId: "legacy-client", scope: "bridge:mcp offline_access", resource: `${BASE}${P}/mcp`, expiresAt: legacyNow + 10 * DAY, used: false, revoked: false },
+      },
+    }));
+
+    let clk = legacyNow;
+    const o = new OAuthServer({ baseUrl: BASE, pathSecret: S, storePath: legacyPath, now: () => clk });
+    const srv = http.createServer((req, res) => {
+      void o.handle(req, res, new URL(req.url!, "http://x")).then((ok) => {
+        if (!ok) res.writeHead(404).end();
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    try {
+      // 旧客户端保留且补齐 grantTypes
+      const clients = o.listClients();
+      expect(clients).toHaveLength(1);
+      expect(clients[0].clientId).toBe("legacy-client");
+      expect(clients[0].grantTypes).toEqual(["authorization_code", "refresh_token"]);
+
+      // 旧 access_token 可用到原到期时间
+      expect(o.verifyAccessToken("legacy-at")).toBeTruthy();
+
+      // 旧 refresh_token 因无明确离线同意记录，刷新必须失败并引导重新授权
+      const legacyRefresh = await fetch(base + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: "legacy-rt", client_id: "legacy-client", client_secret: "legacy-secret" }),
+      });
+      expect(legacyRefresh.status).toBe(400);
+      expect((await legacyRefresh.json()).error).toBe("invalid_grant");
+
+      // 重新同意无需重新注册
+      const reauth = await runOAuthFlow(base, { client_id: "legacy-client", client_secret: "legacy-secret" }, { remember: true });
+      expect(reauth.status).toBe(200);
+      expect(reauth.token?.refresh_token).toBeTruthy();
+
+      // 旧 access_token 过期后自然失效
+      clk += 600_001;
+      expect(o.verifyAccessToken("legacy-at")).toBeNull();
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("revokes one grant via local CLI without affecting sibling grant, kills active session & grace window, and audits lifecycle", async () => {
+    let clk = Date.parse("2026-07-01T00:00:00.000Z");
+    const dataDir = path.join(tmp, "e2e-grants");
+    const sockPath = path.join(os.tmpdir(), `al-${process.pid}-${Date.now()}.sock`);
+    const bridge = createBridge({
+      workspaceRoot: ws,
+      publicBaseUrl: BASE,
+      pathSecret: S,
+      dataDir,
+      adminSocketPath: sockPath,
+      backupDir: ctx.backupDir,
+      jobTempRoot: path.join(tmp, "e2e-g-jobs"),
+      jobHomeRoot: path.join(tmp, "e2e-g-homes"),
+      now: () => clk,
+      port: 0,
+    });
+    await bridge.listen();
+    const o = `http://127.0.0.1:${(bridge.server.address() as { port: number }).port}`;
+
+    const execCli = async (args: string[]) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const code = await runCli(args, {
+        socketPath: sockPath,
+        stdout: (s) => stdout.push(s),
+        stderr: (s) => stderr.push(s),
+      });
+      return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+    };
+
+    try {
+      const reg = (await (await fetch(o + P + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          redirect_uris: [REDIRECT],
+          token_endpoint_auth_method: "client_secret_post",
+          grant_types: ["authorization_code", "refresh_token"],
+          scope: "bridge:mcp",
+          client_name: "GeminiWeb",
+        }),
+      })).json()) as { client_id: string; client_secret: string };
+
+      // 同一客户端建立两条独立授权 A 和 B
+      const flowA = await runOAuthFlow(o, reg, { remember: true, verifier: "a".repeat(50) });
+      const flowB = await runOAuthFlow(o, reg, { remember: true, verifier: "b".repeat(50) });
+      const tokA = flowA.token as { access_token: string; refresh_token: string };
+      const tokB = flowB.token as { access_token: string; refresh_token: string };
+
+      // 为 A 做一次刷新，使旧 refresh_token 进入 120s 重放宽限窗
+      const refA = (await (await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: tokA.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      })).json()) as { access_token: string; refresh_token: string };
+
+      const initMcp = async (accessToken: string) => {
+        const res = await fetch(o + P + "/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${accessToken}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } }),
+        });
+        expect(res.status).toBe(200);
+        return res.headers.get("mcp-session-id")!;
+      };
+      const callMcp = (accessToken: string, sid: string, id: number) =>
+        fetch(o + P + "/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${accessToken}`, "mcp-session-id": sid },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list" }),
+        });
+
+      const sidA = await initMcp(refA.access_token);
+      const sidB = await initMcp(tokB.access_token);
+
+      // 打开 A 的 SSE 长连接（GET /mcp），验证撤销后会立即断开
+      const sseRes = await fetch(o + P + "/mcp", {
+        method: "GET",
+        headers: { Accept: "text/event-stream", Authorization: `Bearer ${refA.access_token}`, "mcp-session-id": sidA },
+      });
+      expect(sseRes.status).toBe(200);
+      const sseReader = sseRes.body!.getReader();
+
+      // 禁止跨 grant 复用 mcp-session-id
+      const cross = await callMcp(tokB.access_token, sidA, 2);
+      expect(cross.status).toBe(401);
+
+      // CLI 查看 grants 与 clients（且不泄露任何 token / client_secret / pathSecret）
+      const listRes = await execCli(["grants", "list", "--json"]);
+      expect(listRes.code).toBe(0);
+      expect(listRes.stdout).not.toContain(refA.access_token);
+      expect(listRes.stdout).not.toContain(refA.refresh_token);
+      expect(listRes.stdout).not.toContain(reg.client_secret);
+      expect(listRes.stdout).not.toContain(S);
+      const grants = (JSON.parse(listRes.stdout) as { grants: Array<{ grantId: string; activeSessions: number }> }).grants;
+      expect(grants).toHaveLength(2);
+      expect(grants.every((g) => g.activeSessions === 1)).toBe(true);
+
+      const grantAId = bridge.oauth.verifyAccessToken(refA.access_token)!.grantId!;
+      const grantBId = bridge.oauth.verifyAccessToken(tokB.access_token)!.grantId!;
+      expect(grantAId).not.toBe(grantBId);
+      expect(grantAId.startsWith("grt_")).toBe(true);
+
+      const showRes = await execCli(["grants", "show", grantAId]);
+      expect(showRes.code).toBe(0);
+      expect(showRes.stdout).toContain("GeminiWeb [自报]");
+      expect(showRes.stdout).toContain("后台续期");
+      expect(showRes.stdout).not.toContain(S);
+
+      const clientsRes = await execCli(["clients", "list", "--json"]);
+      expect(clientsRes.code).toBe(0);
+      expect(clientsRes.stdout).not.toContain(reg.client_secret);
+      expect(clientsRes.stdout).not.toContain(S);
+      const clients = (JSON.parse(clientsRes.stdout) as { clients: Array<{ clientId: string; activeGrants: number }> }).clients;
+      expect(clients).toHaveLength(1);
+      expect(clients[0].activeGrants).toBe(2);
+
+      // 通过本机 CLI 撤销授权 A（免重启）
+      const revRes = await execCli(["grants", "revoke", grantAId, "--json"]);
+      expect(revRes.code).toBe(0);
+      expect(revRes.stdout).not.toContain(S);
+      const revBody = JSON.parse(revRes.stdout) as { revoked: boolean; closedSessions: number };
+      expect(revBody).toMatchObject({ revoked: true, closedSessions: 1 });
+
+      // A 的 SSE 长连接立即关闭
+      const sseEnd = await sseReader.read();
+      expect(sseEnd.done).toBe(true);
+
+      // A 的现有会话、旧宽限窗 refresh_token、新 refresh_token 全部立即失效
+      expect((await callMcp(refA.access_token, sidA, 3)).status).toBe(401);
+      for (const rt of [tokA.refresh_token, refA.refresh_token]) {
+        const r = await fetch(o + P + "/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form({ grant_type: "refresh_token", refresh_token: rt, client_id: reg.client_id, client_secret: reg.client_secret }),
+        });
+        expect(r.status).toBe(400);
+        expect((await r.json()).error).toBe("invalid_grant");
+      }
+
+      // 授权 B 的既有会话与刷新完全不受影响
+      expect((await callMcp(tokB.access_token, sidB, 4)).status).toBe(200);
+      const refB = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: tokB.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(refB.status).toBe(200);
+
+      // 审计日志包含 grantId 与 OAuth 生命周期事件，且不含任何敏感凭据；支持按 clientId 前缀过滤到 MCP 调用
+      await new Promise<void>((r) => setTimeout(r, 50));
+      const auditRes = await execCli(["audit", "--grant", grantAId, "--json"]);
+      expect(auditRes.code).toBe(0);
+      expect(auditRes.stdout).not.toContain(refA.access_token);
+      expect(auditRes.stdout).not.toContain(refA.refresh_token);
+      expect(auditRes.stdout).not.toContain(reg.client_secret);
+      expect(auditRes.stdout).not.toContain(S);
+      const entries = (JSON.parse(auditRes.stdout) as { entries: Array<Record<string, unknown>> }).entries;
+      expect(entries.some((e) => e.event === "oauth.grant_created" && e.grantId === grantAId)).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.token_refreshed" && e.grantId === grantAId)).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.grant_revoked" && e.grantId === grantAId && e.closedSessions === 1)).toBe(true);
+      expect(entries.some((e) => e.method === "initialize" && e.grantId === grantAId)).toBe(true);
+
+      const byClientId = await execCli(["audit", "--client", reg.client_id.slice(0, 8), "--json"]);
+      expect(byClientId.code).toBe(0);
+      const clientEntries = (JSON.parse(byClientId.stdout) as { entries: Array<Record<string, unknown>> }).entries;
+      expect(clientEntries.some((e) => e.method === "initialize" && e.grantId === grantAId)).toBe(true);
+    } finally {
+      await bridge.close();
+    }
+  }, 20000);
 });
