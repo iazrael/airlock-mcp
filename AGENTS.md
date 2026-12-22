@@ -7,3 +7,4 @@
 - MCP 工具新增或对外行为、Schema 变化时，必须同步更新 `src/mcpServer.ts` 中的工具主描述（`description`）和相关参数说明（`.describe()`），核对 `annotations`。主描述要让客户端直接看到新增能力、关键参数和安全限制，不能只写在参数说明或文档里。
 - 在 `tests/bridge.test.ts` 通过 MCP `tools/list` 验证受影响工具的主描述、参数说明和操作标注。交付时说明验证结果，区分本地构建与已部署服务。
 - 对外行为或 Schema 有变化时，同步[文档](docs/README.md)、`package.json` 和锁文件。部署按 [README](README.md) 操作，重启后核对 MCP 版本。
+- 常驻实例统一由 PM2 管理。先用 `npm run pm2:status` 检查，按 README 启动或更新，不用 nohup 或后台命令另起实例。临时测试使用独立端口和数据目录，结束后清理。

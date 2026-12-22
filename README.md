@@ -63,21 +63,21 @@ openssl rand -hex 16
 
 ### 3. 构建、测试与启动
 
+常驻服务由当前用户的 PM2 管理。先用 `pm2 -v` 确认已安装 PM2，再从项目根目录执行。首次接管已有服务时，先核实监听进程和工作目录，测试、构建通过后再用 SIGTERM 停止旧进程，等端口释放。
+
 ```bash
-npm run build
-npm test
-npm start
+npm test && npm run build
+npm run pm2:start
+npm run pm2:status
 ```
+
+[ecosystem.config.cjs](ecosystem.config.cjs) 固定工作目录，单实例运行构建产物。服务从项目根目录读取 `.env`，保留原有 OAuth 数据和隧道。确认监听地址和客户端连接正常后执行 `pm2 save`，它会保存当前用户的整个 PM2 进程列表。登录后自动恢复还需要已加载的 PM2 启动服务。
+
+日常更新用 `npm test && npm run build && npm run pm2:restart`，重启时连接会短暂中断。用 `npm run pm2:logs` 查看日志，`npm run pm2:stop` 停止服务。前台调试可用 `npm start`，避免与常驻实例共用端口和数据目录。
+
+重启后在客户端重新连接，核对 `initialize` 返回的版本和 `tools/list` 工具清单。
 
 > **版本维护约定**：服务端 `serverInfo.version` 自动读取 [package.json](package.json) 的 `version`。每次新增或修改对外功能、工具 Schema 或协议行为时，需同步递增 `package.json` 版本号并重新构建重启，方便客户端（如 Gemini）识别更新。
-
-后台常驻运行示例：
-
-```bash
-nohup node dist/index.js >> bridge.log 2>&1 </dev/null &
-```
-
-更新现有实例时，确认当前服务进程和工作目录，先运行测试和构建，再用 `SIGTERM` 停止旧进程，并按原启动方式从同一目录启动新进程。保留 `.env`、OAuth 数据和现有隧道。重启后，在客户端重新连接并核对 `initialize` 返回的版本与 `tools/list` 工具清单。
 
 ### 4. 配置 Cloudflare Named Tunnel
 

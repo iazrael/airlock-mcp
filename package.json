@@ -9,6 +9,11 @@
     "dev": "tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
+    "pm2:start": "pm2 start ecosystem.config.cjs --only airlock-mcp",
+    "pm2:restart": "pm2 restart ecosystem.config.cjs --only airlock-mcp",
+    "pm2:stop": "pm2 stop airlock-mcp",
+    "pm2:status": "pm2 show airlock-mcp",
+    "pm2:logs": "pm2 logs airlock-mcp",
     "test": "vitest run",
     "makelink": "tsx scripts/makelink.ts"
   },
