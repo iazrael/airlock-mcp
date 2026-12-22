@@ -31,9 +31,29 @@
 {"project":"cloudcli","cwd":".worktrees/bot-memory","dry_run":true,"edits":[{"path":"src/schema.ts","old_text":"limit = 10","new_text":"limit = 20","start_line":20,"end_line":80}]}
 ```
 
+## 运行项目检查
+
+用 `project_check` 运行指定 `project` 和 `cwd` 中已有的 `test`、`build`、`lint` 或 `typecheck` npm 脚本。脚本必须定义在该目录的 `package.json` 中。只有 `test` 可以传 `files`。省略 `runner` 时，文件参数交给项目的 `test` 脚本处理。执行较久时，用返回的 `job_id` 查询状态或日志。
+
+```json
+{"project":"default","cwd":".","action":"test","files":["tests/bridge.test.ts"],"wait_seconds":20}
+```
+
+定向测试可以选 `runner: "tsx"` 或 `runner: "vitest"`，并传至少一个相对于 `cwd` 的现有测试文件。Airlock 分别执行本地的 `tsx --test` 或 `vitest run`，从该目录的 `node_modules/.bin` 查找执行器，缺依赖直接报错。选 `tsx` 时可传相对于 `cwd` 的 `tsconfig`，省略时由 tsx 查找配置。Vitest 按自己的规则将路径用作测试过滤条件。
+
+```json
+{"project":"cloudcli","action":"test","runner":"tsx","tsconfig":"server/tsconfig.json","files":["server/shared/tests/stable-node-exec-path.test.ts"]}
+```
+
+```json
+{"project":"cloudcli","action":"test","runner":"vitest","files":["src/modules/file-tree/tests/buildSearchTree.test.ts"]}
+```
+
+客户端支持按工具设「始终允许」时，可以单独为 `project_check` 设置。测试代码、执行器配置和 npm 生命周期脚本仍以宿主用户权限运行，可能写文件和联网。只在信任工作区代码时开启，切换到不信任的项目或分支前撤销。通用命令继续使用 `job_start` 并逐次确认。
+
 ## 找到长日志中间的错误
 
-`job_start`、`job_status` 和 `git_push` 的 `wait_seconds` 上限统一为 30 秒（`0..30`，为 60 秒 RPC/代理超时留出安全余量）。普通任务的 `os.homedir()` 指向隔离目录，查不到宿主用户目录里的 CLI。
+`project_check`、`job_start`、`job_status` 和 `git_push` 的 `wait_seconds` 上限统一为 30 秒（`0..30`，为 60 秒 RPC/代理超时留出安全余量）。普通任务的 `os.homedir()` 指向隔离目录，查不到宿主用户目录里的 CLI。
 
 给 `job_status` 传 `only_failures: true`，可从已采集日志开头找出含 ✖、FAIL、Error 等标记的前 `tail_lines` 行。结果在 `log_tail`，可能误报或漏报，任务成败看退出码。
 

@@ -1,5 +1,6 @@
 import { Worker } from "node:worker_threads";
 import fs from "node:fs";
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { createFile, deleteFile, editFiles, listDir, readFiles, type FsContext } from "./tools/fsTools.js";
@@ -283,9 +284,87 @@ export function createMcpServer(deps: McpDeps): McpServer {
     },
   }, (a) => wrap(() => deps.jobs.startGitPush(rootFor(a.project), a, a.project)));
 
+  server.registerTool("project_check", {
+    description:
+      "Run project checks (test, build, lint, or typecheck) in the selected project/cwd using existing npm scripts or a local test runner. " +
+      "Only test accepts files, which must be existing relative paths inside cwd. With runner=tsx or runner=vitest, files are required and the runner must be installed locally in cwd. " +
+      "tsx accepts an optional relative tsconfig. Without runner, files are passed to the project's npm test script. No package downloads, custom commands, flags, or environment overrides. " +
+      "Test code, runner configuration, and npm lifecycle scripts run with host user privileges and may write files or use the network. " +
+      "Only grant persistent approval for workspaces whose code you trust. Use wait_seconds for short checks or follow the job_id with job_status and job_log.",
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    inputSchema: z.strictObject({
+      ...fileParams,
+      action: z.enum(["test", "build", "lint", "typecheck"]).describe("Check to run. Uses the matching npm script unless a test runner is selected."),
+      files: z.array(z.string().min(1)).min(1).optional().describe("Only for test, required with runner. Existing file paths relative to cwd, without traversal, option prefixes, or symlinks outside cwd."),
+      runner: z.enum(["tsx", "vitest"]).optional().describe("Only for test. Use local tsx --test or vitest run with files. Omit to run the project's npm test script."),
+      tsconfig: z.string().min(1).optional().describe("Only with runner=tsx. Existing TypeScript config file relative to cwd. Omit to use tsx's default config discovery."),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Seconds to wait for completion and log tail (0..${MAX_WAIT_SECONDS}, default 0).`),
+    }),
+  }, (a) => wrap(() => {
+    if (a.action !== "test" && (a.files || a.runner)) {
+      throw new BridgeError("INVALID_CHECK_OPTIONS", "runner and files are only allowed for test");
+    }
+    if (a.tsconfig && a.runner !== "tsx") {
+      throw new BridgeError("INVALID_CHECK_OPTIONS", "tsconfig is only allowed with runner=tsx");
+    }
+    if (a.runner && !a.files) throw new BridgeError("INVALID_CHECK_OPTIONS", "files are required with runner");
+    const root = rootFor(a.project);
+    const cwd = resolveSafe(root, a.cwd ?? ".", { write: true });
+    if (!fs.statSync(cwd.real, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new BridgeError("CWD_NOT_FOUND", "cwd must be an existing directory");
+    }
+    const relativeFile = (file: string) => {
+      if (path.isAbsolute(file) || path.win32.isAbsolute(file) || file.startsWith("-") || file.split(/[\\/]/).includes("..")) {
+        throw new BridgeError("PATH_INVALID", "files and tsconfig must be relative paths without traversal or option prefixes");
+      }
+      const safe = resolveSafe(cwd.real, file, { write: true });
+      if (!fs.statSync(safe.real, { throwIfNoEntry: false })?.isFile()) {
+        throw new BridgeError("PATH_INVALID", "files and tsconfig must point to existing files inside cwd");
+      }
+      return `./${path.relative(cwd.real, safe.abs)}`;
+    };
+    const files = (a.files ?? []).map(relativeFile);
+    const job = { root, project: a.project, cwd: cwd.rel || ".", wait_seconds: a.wait_seconds };
+    if (a.runner) {
+      const command = `./node_modules/.bin/${a.runner}`;
+      const runner = resolveSafe(cwd.real, command, { write: true });
+      if (!fs.statSync(runner.real, { throwIfNoEntry: false })?.isFile()) {
+        throw new BridgeError("TEST_RUNNER_NOT_FOUND", `local ${a.runner} is missing from node_modules/.bin in cwd`);
+      }
+      const args = a.runner === "tsx"
+        ? [...(a.tsconfig ? ["--tsconfig", relativeFile(a.tsconfig)] : []), "--test", ...files]
+        : ["run", ...files];
+      return deps.jobs.start({ ...job, command, args });
+    }
+    const manifest = resolveSafe(cwd.real, "package.json", { write: true });
+    if (!fs.statSync(manifest.real, { throwIfNoEntry: false })?.isFile()) {
+      throw new BridgeError("PROJECT_SCRIPT_NOT_FOUND", "cwd must contain a package.json with the requested script");
+    }
+    let scripts: Record<string, unknown> | undefined;
+    try {
+      scripts = JSON.parse(fs.readFileSync(manifest.real, "utf8").replace(/^\uFEFF/, ""))?.scripts;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new BridgeError("PROJECT_SCRIPT_NOT_FOUND", "cwd must contain a package.json with the requested script");
+      }
+      if (e instanceof SyntaxError) throw new BridgeError("INVALID_PACKAGE_JSON", "cwd contains an invalid package.json");
+      throw e;
+    }
+    const script = scripts && Object.hasOwn(scripts, a.action) ? scripts[a.action] : undefined;
+    if (typeof script !== "string" || !script.trim()) {
+      throw new BridgeError("PROJECT_SCRIPT_NOT_FOUND", `package.json in cwd does not define the "${a.action}" script`);
+    }
+    return deps.jobs.start({
+      ...job,
+      command: "npm",
+      args: ["--prefix", ".", "run", a.action, ...(files.length ? ["--", ...files] : [])],
+    });
+  }));
+
   server.registerTool("job_start", {
     description:
       "Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
+      "For existing npm test, build, lint, and typecheck scripts, prefer project_check. " +
       "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ with a private per-job HOME (os.homedir() will not locate host CLI installations) and a separate private TMPDIR " +
       "(exception: sanctioned git push keeps real HOME for ssh keys). " +
       `git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, prefer git_push (only "push origin <prefix>/<name>" is allowed; prefixes: ${pushPrefixList}). ` +
@@ -317,10 +396,10 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_status", {
     annotations: RO,
     description:
-      `Get job status, exit code, and redacted log tail (optional wait_seconds 0..${MAX_WAIT_SECONDS}). Set only_failures=true to search captured logs for likely failures instead of returning the tail. ` +
+      `Get status, exit code, and redacted log tail for project_check, job_start, or git_push (optional wait_seconds 0..${MAX_WAIT_SECONDS}). Set only_failures=true to search captured logs for likely failures instead of returning the tail. ` +
       "If log_tail_truncated is true, use job_log with the same job_id to search the captured output. log_cap_reached means capture stopped at 32MiB.",
     inputSchema: {
-      job_id: z.string().describe("Job UUID returned by job_start, git_push, or job_list."),
+      job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
       wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Seconds to block waiting for completion, 0..${MAX_WAIT_SECONDS} (default 0; resolves early when the job ends).`),
       only_failures: z.boolean().optional().describe("Search captured logs for common failure markers, returning the first tail_lines matches in log_tail. Heuristic, check exit_code."),
       tail_lines: z.number().int().min(1).max(500).optional().describe("Number of trailing log lines to return, 1..500 (default 120)."),
@@ -329,9 +408,9 @@ export function createMcpServer(deps: McpDeps): McpServer {
 
   server.registerTool("job_log", {
     annotations: RO,
-    description: "Search redacted job_start or git_push logs. Use is_regex for a regex and case_sensitive to control case matching. Omit query to browse. Pass next_line as from_line with the same filters to continue.",
+    description: "Search redacted project_check, job_start, or git_push logs. Use is_regex for a regex and case_sensitive to control case matching. Omit query to browse. Pass next_line as from_line with the same filters to continue.",
     inputSchema: {
-      job_id: z.string().describe("Job UUID returned by job_start, git_push, or job_list."),
+      job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
       query: z.string().min(1).max(256).optional().describe("Literal substring or JavaScript regex pattern."),
       is_regex: z.boolean().optional().describe("Match a regex against the first 4096 characters of each line."),
       case_sensitive: z.boolean().optional().describe("Case-sensitive match (default true)."),
@@ -350,7 +429,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_stop", {
     description: "Stop a running job and its entire process group (SIGTERM then SIGKILL). Returns the job's actual final status.",
     inputSchema: {
-      job_id: z.string().describe("Job UUID returned by job_start, git_push, or job_list."),
+      job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
     },
   }, (a) => wrap(() => deps.jobs.stop(a)));
 

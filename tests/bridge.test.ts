@@ -1141,7 +1141,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         "list_projects", "list_dir", "read_files", "job_log", "search_text",
         "edit_files", "create_file", "delete_file",
         "git_read", "git_write", "git_push",
-        "job_start", "job_status", "job_list", "job_stop",
+        "project_check", "job_start", "job_status", "job_list", "job_stop",
       ];
       expect(tools.map((t) => t.name).sort()).toEqual([...expectedTools].sort());
       // Ensure clients see the workflow hints in tools/list without inspecting parameter schemas.
@@ -1169,6 +1169,12 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["git_push", "force_with_lease"],
         ["git_push", "job_status"],
         ["git_push", "max wait_seconds: 30"],
+        ["project_check", "test, build, lint, or typecheck"],
+        ["project_check", "Only test accepts files"],
+        ["project_check", "runner=tsx or runner=vitest"],
+        ["project_check", "relative tsconfig"],
+        ["project_check", "host user privileges"],
+        ["job_start", "prefer project_check"],
         ["job_start", "pr edit"],
         ["job_start", "os.homedir()"],
         ["job_start", "1..30"],
@@ -1188,7 +1194,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       for (const ro of ["list_projects", "list_dir", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
         expect(byName.get(ro)?.annotations, ro).toMatchObject({ readOnlyHint: true, destructiveHint: false });
       }
-      for (const rw of ["edit_files", "create_file"]) {
+      for (const rw of ["edit_files", "create_file", "project_check"]) {
         expect(byName.get(rw)?.annotations, rw).toMatchObject({ readOnlyHint: false, destructiveHint: false });
       }
       expect(byName.get("git_push")?.annotations).toMatchObject({ destructiveHint: true });
@@ -1202,6 +1208,92 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
           expect(prop.description, `${t.name}.${k}`).toBeTruthy();
         }
       }
+      expect(byName.get("project_check")?.inputSchema.properties?.files?.description).toContain("symlinks outside cwd");
+      expect(byName.get("project_check")?.inputSchema.properties?.action?.description).toContain("matching npm script unless a test runner is selected");
+      expect(byName.get("project_check")?.inputSchema.properties?.runner?.description).toContain("local tsx --test or vitest run");
+      expect(byName.get("project_check")?.inputSchema.properties?.tsconfig?.description).toContain("relative to cwd");
+
+      const checkDir = path.join(ws, ".worktrees", "check-fixture");
+      fs.mkdirSync(path.join(checkDir, "nested"), { recursive: true });
+      fs.writeFileSync(path.join(checkDir, "package.json"), "\uFEFF" + JSON.stringify({
+        scripts: Object.fromEntries(["typecheck", "lint", "build", "test"].map((action) => [action, "node check.cjs"])),
+      }));
+      fs.writeFileSync(path.join(checkDir, "check.cjs"), "console.log(JSON.stringify([process.env.npm_lifecycle_event, ...process.argv.slice(2)]))");
+      fs.writeFileSync(path.join(checkDir, "one test.ts"), "");
+      fs.symlinkSync(path.join(ws, "a.txt"), path.join(checkDir, "outside.test.ts"));
+      const check = async (id: number, args: Record<string, unknown>) => (await parse(await rpc({
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: { name: "project_check", arguments: { project: "default", cwd: ".worktrees/check-fixture", wait_seconds: 5, ...args } },
+      }, sid))).result;
+      for (const [i, [action, files]] of ([
+        ["typecheck", undefined], ["lint", undefined], ["build", undefined], ["test", ["one test.ts"]],
+      ] as const).entries()) {
+        const result = await check(70 + i, { action, files });
+        const job = JSON.parse(result.content[0].text);
+        expect(job).toMatchObject({ status: "completed", exit_code: 0 });
+        expect(job.log_tail).toContain(JSON.stringify([action, ...(files ? ["./one test.ts"] : [])]));
+        if (action === "test") {
+          const log = await parse(await rpc({
+            jsonrpc: "2.0", id: 85, method: "tools/call",
+            params: { name: "job_log", arguments: { job_id: job.job_id, query: "./one test.ts" } },
+          }, sid));
+          expect(log.result.content[0].text).toContain("./one test.ts");
+        }
+      }
+      for (const [i, [args, error]] of ([
+        [{ action: "deploy" }, "Input validation error"],
+        [{ action: "test", command: "node" }, "Input validation error"],
+        [{ action: "test", args: ["--flag"] }, "Input validation error"],
+        [{ action: "test", env: { NODE_ENV: "production" } }, "Input validation error"],
+        [{ action: "build", files: ["one test.ts"] }, "INVALID_CHECK_OPTIONS"],
+        [{ action: "test", runner: "node", files: ["one test.ts"] }, "Input validation error"],
+        [{ action: "build", runner: "tsx" }, "INVALID_CHECK_OPTIONS"],
+        [{ action: "test", runner: "tsx" }, "INVALID_CHECK_OPTIONS"],
+        [{ action: "test", runner: "vitest", tsconfig: "tsconfig.json", files: ["one test.ts"] }, "INVALID_CHECK_OPTIONS"],
+        [{ action: "test", runner: "tsx", files: ["one test.ts"] }, "TEST_RUNNER_NOT_FOUND"],
+        [{ action: "test", files: [path.join(checkDir, "one test.ts")] }, "PATH_INVALID"],
+        [{ action: "test", files: ["../one test.ts"] }, "PATH_INVALID"],
+        [{ action: "test", files: ["--flag"] }, "PATH_INVALID"],
+        [{ action: "test", files: ["outside.test.ts"] }, "PATH_OUTSIDE_WORKSPACE"],
+        [{ action: "test", files: ["missing.test.ts"] }, "PATH_INVALID"],
+        [{ action: "test", cwd: ".." }, "PATH_OUTSIDE_WORKSPACE"],
+        [{ action: "test", cwd: ".worktrees/check-fixture/nested" }, "PROJECT_SCRIPT_NOT_FOUND"],
+      ] as const).entries()) {
+        const result = await check(90 + i, args);
+        expect(result.isError, JSON.stringify(args)).toBe(true);
+        expect(result.content[0].text).toContain(error);
+      }
+      fs.writeFileSync(path.join(checkDir, "package.json"), '{"scripts":{"test":"node check.cjs"}}');
+      const missingScript = await check(105, { action: "lint" });
+      expect(missingScript.isError).toBe(true);
+      expect(missingScript.content[0].text).toContain("PROJECT_SCRIPT_NOT_FOUND");
+
+      fs.mkdirSync(path.join(checkDir, "node_modules", ".bin"), { recursive: true });
+      fs.writeFileSync(path.join(checkDir, "runner.cjs"), "#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))", { mode: 0o755 });
+      fs.writeFileSync(path.join(checkDir, "tsconfig.json"), "{}");
+      fs.symlinkSync(path.join(ws, "a.txt"), path.join(checkDir, "outside.json"));
+      for (const [i, [runner, tsconfig, args]] of ([
+        ["tsx", "tsconfig.json", ["--tsconfig", "./tsconfig.json", "--test", "./one test.ts"]],
+        ["vitest", undefined, ["run", "./one test.ts"]],
+      ] as const).entries()) {
+        fs.symlinkSync("../../runner.cjs", path.join(checkDir, "node_modules", ".bin", runner));
+        const result = await check(110 + i, { action: "test", runner, tsconfig, files: ["one test.ts"] });
+        const job = JSON.parse(result.content[0].text);
+        expect(job).toMatchObject({ status: "completed", exit_code: 0 });
+        expect(job.log_tail).toContain(JSON.stringify(args));
+      }
+      const outsideConfig = await check(112, { action: "test", runner: "tsx", tsconfig: "outside.json", files: ["one test.ts"] });
+      expect(outsideConfig.isError).toBe(true);
+      expect(outsideConfig.content[0].text).toContain("PATH_OUTSIDE_WORKSPACE");
+      const outsideRunnerDir = path.join(checkDir, "nested", "node_modules", ".bin");
+      fs.mkdirSync(outsideRunnerDir, { recursive: true });
+      fs.writeFileSync(path.join(checkDir, "nested", "example.test.ts"), "");
+      fs.symlinkSync(path.join(checkDir, "runner.cjs"), path.join(outsideRunnerDir, "tsx"));
+      const outsideRunner = await check(113, {
+        action: "test", runner: "tsx", cwd: ".worktrees/check-fixture/nested", files: ["example.test.ts"],
+      });
+      expect(outsideRunner.isError).toBe(true);
+      expect(outsideRunner.content[0].text).toContain("PATH_OUTSIDE_WORKSPACE");
 
       const readRes = await parse(await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_files", arguments: { files: [{ path: "a.txt" }], project: "default" } } }, sid));
       const rawText = readRes.result.content[0].text as string;
