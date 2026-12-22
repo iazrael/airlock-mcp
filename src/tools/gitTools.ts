@@ -56,6 +56,7 @@ export interface GitReadInput {
   ref?: string;
   staged?: boolean;
   stat_only?: boolean;
+  check?: boolean;
   limit?: number;
 }
 
@@ -289,6 +290,7 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
   const action = input.action as string;
   guardWord(action, "action");
   if (!READ_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `read action "${action}" is not supported`);
+  if (input.check && action !== "diff") throw new BridgeError("GIT_BLOCKED", "check requires diff");
   if (input.ref !== undefined) guardWord(input.ref, "ref");
 
   const cwd = resolveExistingDir(root, input.cwd, false);
@@ -342,12 +344,30 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
     case "status":
       return git(cwd, ["status", "--short", "--branch"]);
     case "diff": {
+      if (input.check && input.stat_only) throw new BridgeError("GIT_BLOCKED", "choose check or stat_only");
       const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
       const args = ["diff"];
+      if (input.check) args.push("--check");
       if (input.staged) args.push("--cached");
       if (input.stat_only) args.push("--stat");
       if (input.ref) args.push(input.ref);
       args.push("--", ...rels);
+      if (input.check) {
+        try {
+          const { stdout, stderr } = await run("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+            cwd,
+            env: cleanGitEnv(),
+            maxBuffer: MAX_GIT_BUFFER_BYTES,
+          });
+          return { ok: true, ...formatGitOutput(stdout, stderr, false) };
+        } catch (e) {
+          const err = e as { code?: number | string; stdout?: string; stderr?: string; message: string };
+          if (err.code === 2) {
+            return { ok: false, ...formatGitOutput(err.stdout ?? "", err.stderr ?? "", false) };
+          }
+          throw new BridgeError("GIT_FAILED", formatGitErrorDetail(err.stderr || err.stdout || err.message));
+        }
+      }
       return git(cwd, args);
     }
     case "log": {

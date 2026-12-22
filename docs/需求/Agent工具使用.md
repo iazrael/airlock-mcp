@@ -45,6 +45,7 @@
 
 ## 更新远端引用、暂存和修改 PR
 
+- `git_read(action="diff", cwd=".", check=true)` 运行 `git diff --check` 检查尾随空白和冲突标记，返回 `ok` 与严格打码后的输出，不能与 `stat_only` 同时传。
 - `git_write(action="fetch", cwd=".", branch="main")` 只从 origin 更新指定的 main、master 或白名单分支的远端跟踪引用。工作区内容不变。
 - `git_write(action="add", cwd=".", update_tracked=true)` 暂存该目录内已跟踪文件的修改和删除。不要同时传 paths。遇到受保护路径整批拒绝。
 - 用 `job_start` 执行 `gh`，例如 `["pr","edit","86","--title","新标题","--body","新正文"]`。可省略 PR 编号使用当前分支。只允许直接传标题或正文，禁止从文件读取。

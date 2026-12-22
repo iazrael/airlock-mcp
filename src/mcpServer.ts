@@ -231,7 +231,8 @@ export function createMcpServer(deps: McpDeps): McpServer {
     annotations: RO,
     description:
       "Read-only git inspection on any directory or worktree inside the selected project (e.g. main repo, '.worktrees/foo', '_worktrees/bar'). " +
-      "Supports status, diff, log, show, worktree_list, and remote_head (queries origin). Hooks are disabled and source patches are unmasked and output is capped at 200KiB. " +
+      "Supports status, diff (including check=true for git diff --check whitespace/conflict checks), log, show, worktree_list, and remote_head (queries origin). " +
+      "Hooks are disabled, source patches are unmasked (diff check output is strictly redacted), and output is capped at 200KiB. " +
       "Prefer this over job_start for read-only git commands.",
     inputSchema: {
       ...projectParam,
@@ -242,6 +243,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       ref: z.string().optional().describe('Optional git ref/commit/range for diff, log, or show (default "HEAD" for show; must not start with "-").'),
       staged: z.boolean().optional().describe("For diff only: inspect staged changes (--cached; default false)."),
       stat_only: z.boolean().optional().describe("For diff or show: return only --stat summary instead of full patch (default false)."),
+      check: z.boolean().optional().describe("For diff only: run git diff --check for whitespace errors and conflict markers; returns ok=true/false with strictly redacted output (cannot combine with stat_only; default false)."),
       limit: z.number().int().min(1).max(100).optional().describe("For log only: number of commits to return, 1..100 (default 20)."),
     },
   }, (a) => wrap(() => gitRead(rootFor(a.project), a, pushPrefixes)));

@@ -875,6 +875,30 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
     expect((await gitRead(repo, { action: "log", limit: 1 })).stdout).toContain("main commit");
   });
 
+  it("supports git_read diff check=true for whitespace/conflict checks with strict redaction", async () => {
+    const clean = await gitRead(repo, { action: "diff", check: true });
+    expect(clean).toEqual({ ok: true, stdout: "", stderr: "" });
+
+    // Trailing whitespace triggers exit code 2 -> ok: false (not GIT_FAILED) and strictly redacts secrets
+    fs.writeFileSync(path.join(repo, "f.txt"), "API_KEY=supersecret123   \n");
+    try {
+      const dirty = await gitRead(repo, { action: "diff", check: true });
+      expect(dirty.ok).toBe(false);
+      expect(dirty.stdout).toContain("f.txt:1: trailing whitespace");
+      expect(dirty.stdout).toContain("[已打码]");
+      expect(dirty.stdout).not.toContain("supersecret123");
+
+      // staged check stays clean while unstaged
+      expect((await gitRead(repo, { action: "diff", check: true, staged: true })).ok).toBe(true);
+    } finally {
+      fs.writeFileSync(path.join(repo, "f.txt"), "1\n");
+    }
+
+    await expect(gitRead(repo, { action: "diff", check: true, stat_only: true })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitRead(repo, { action: "status", check: true })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitRead(repo, { action: "diff", check: true, ref: "nonexistentref999" })).rejects.toThrow(/GIT_FAILED/);
+  });
+
   it("throws GIT_FAILED on git command error and hard-blocks unsafe actions, escapes, and non-worktree remove", async () => {
     await expect(gitRead(repo, { action: "show", ref: "nonexistentref999" })).rejects.toThrow(/GIT_FAILED/);
     for (const action of ["push", "remote", "fetch", "pull", "config", "-c"]) {
@@ -1057,6 +1081,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["search_text", "raw source"],
         ["edit_files", "source unmasked"],
         ["git_read", "source patches"],
+        ["git_read", "check=true"],
         ["git_write", "fetch"],
         ["git_write", "update_tracked"],
         ["git_push", "force_with_lease"],
@@ -1222,6 +1247,10 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
 
       const gs = await call(13, "git_read", { action: "status", project: "proj2" });
       expect(gs.isError).toBeUndefined();
+
+      const gc = await call(16, "git_read", { action: "diff", check: true, project: "proj2" });
+      expect(gc.isError).toBeUndefined();
+      expect(JSON.parse(gc.content[0].text)).toMatchObject({ ok: true, stdout: "" });
 
       const gpBlocked = await call(14, "git_push", { project: "proj2", branch: "main" });
       expect(gpBlocked.isError).toBe(true);
