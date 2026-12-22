@@ -4,7 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { createFile, deleteFile, editFiles, listDir, readFiles, type FsContext } from "./tools/fsTools.js";
 import { DEFAULT_PUSH_PREFIXES, gitRead, gitWrite, listWorktrees, validatePushPrefixes } from "./tools/gitTools.js";
-import { JobManager } from "./jobs/jobManager.js";
+import { JobManager, MAX_WAIT_SECONDS } from "./jobs/jobManager.js";
 import { BridgeError, resolveSafe } from "./security/pathGuard.js";
 
 export interface McpDeps {
@@ -251,16 +251,18 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("git_write", {
     description:
       "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
-      "Supports worktree_add, worktree_remove, add, commit and fetch (origin only, main/master or allowed development branches). For add, use update_tracked=true without paths to stage only tracked changes and deletions under cwd. No push/remote/pull/config (use git_push for sanctioned git push).",
+      `Supports worktree_add, worktree_remove, add, commit, fetch (origin only, main/master or allowed development branches), branch_delete (safe -d only on allowed prefixes: ${pushPrefixList}; never main/master), and rebase (whitelisted branches only onto main/master/origin or allowed branches; use rebase_op="start"|"continue"|"abort"). ` +
+      "For add, use update_tracked=true without paths to stage only tracked changes and deletions under cwd. No push/remote/pull/config (use git_push for sanctioned git push).",
     inputSchema: {
       ...projectParam,
-      action: z.enum(["worktree_add", "worktree_remove", "add", "commit", "fetch"]).describe("Write git operation to run."),
+      action: z.enum(["worktree_add", "worktree_remove", "add", "commit", "fetch", "branch_delete", "rebase"]).describe("Write git operation to run."),
       cwd: z.string().min(1).describe('Required workspace-relative target directory or worktree path (pass "." for the main repo, or a worktree path like ".worktrees/bot-memory").'),
-      branch: z.string().optional().describe('Required remote branch for fetch. Optional new branch name for action="worktree_add" (defaults to "wt/<basename of cwd>").'),
+      branch: z.string().optional().describe(`Required branch for fetch or branch_delete (safe -d only on prefixes: ${pushPrefixList}). Optional new branch name for action="worktree_add" (defaults to "wt/<basename of cwd>").`),
       paths: z.array(z.string()).optional().describe('Required for add unless update_tracked is true: explicit file or subdirectory paths relative to cwd (do NOT pass ".").'),
       update_tracked: z.boolean().optional().describe("For add only, stage tracked changes and deletions under cwd. Omit paths."),
       message: z.string().optional().describe('Required for action="commit": commit message.'),
-      ref: z.string().optional().describe('Optional base ref for action="worktree_add" (defaults to HEAD).'),
+      ref: z.string().optional().describe('Optional base ref for action="worktree_add" (defaults to HEAD), or required target ref for action="rebase" with rebase_op="start" (main, master, origin/main, origin/master, or whitelisted branch).'),
+      rebase_op: z.enum(["start", "continue", "abort"]).optional().describe('For action="rebase" only: start rebase onto ref (default "start"), continue after resolving conflicts ("continue"), or abort ("abort").'),
     },
   }, (a) => wrap(() => gitWrite(rootFor(a.project), a, pushPrefixes)));
 
@@ -269,14 +271,14 @@ export function createMcpServer(deps: McpDeps): McpServer {
     description:
       "Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled, output redacted). " +
       "To rewrite history, pass force_with_lease with the full remote SHA verified via git_read remote_head. This can discard commits. " +
-      `Allowed branch prefixes: ${pushPrefixList}. If still running after the default 20-second wait, returns a job_id for job_status or job_log. Follow that job before retrying.`,
+      `Allowed branch prefixes: ${pushPrefixList}. If still running after the default 20-second wait (max wait_seconds: ${MAX_WAIT_SECONDS}), returns a job_id for job_status or job_log. Follow that job before retrying.`,
     inputSchema: {
       ...projectParam,
       branch: z.string().describe(`Branch name to push to origin (must match "<prefix>/<name>", allowed prefixes: ${pushPrefixList}; no "..", no refspecs, no flags).`),
       cwd: z.string().optional().describe('Workspace-relative directory or worktree path (default "."; e.g. ".worktrees/bot-memory").'),
       force_with_lease: z.string().optional().describe("Rewrite this branch only if its remote tip equals this full SHA from git_read remote_head. Can discard commits."),
       set_upstream: z.boolean().optional().describe("Set upstream tracking reference (-u / --set-upstream; default false)."),
-      wait_seconds: z.number().int().min(0).max(60).optional().describe("Request job-style output after waiting 0..60 seconds. If omitted, wait 20 seconds and return stdout/stderr on fast completion or job_id if still running."),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Request job-style output after waiting 0..${MAX_WAIT_SECONDS} seconds. If omitted, wait 20 seconds and return stdout/stderr on fast completion or job_id if still running.`),
       timeout_seconds: z.number().int().min(1).max(120).optional().describe("Maximum push runtime in seconds, 1..120 (default 60)."),
     },
   }, (a) => wrap(() => deps.jobs.startGitPush(rootFor(a.project), a, a.project)));
@@ -289,7 +291,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       `git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, prefer git_push (only "push origin <prefix>/<name>" is allowed; prefixes: ${pushPrefixList}). ` +
       'gh allows only "pr create/view/list/diff/checks/edit" (GH_TOKEN injected from bridge .env; pr edit accepts optional PR number then inline --title/--body only, pr create blocks -F/-T/--template/--attach/--body-file/--recover). ' +
       'For PRs, use command="gh" with args=["pr","view","123","--repo","owner/repo"] to avoid client URL restrictions. ' +
-      "rg/grep block --hidden/--no-ignore/-u/-. Pass wait_seconds (1..60) for short commands to get exit_code and log_tail in one round-trip.",
+      `rg/grep block --hidden/--no-ignore/-u/-. Pass wait_seconds (1..${MAX_WAIT_SECONDS}) for short commands to get exit_code and log_tail in one round-trip.`,
     inputSchema: {
       ...projectParam,
       command: z.string().describe('Executable name or path (no shell syntax, e.g. "npm", "npx", "node", "git", "gh").'),
@@ -297,7 +299,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       env: z.record(z.string(), z.string().max(256)).optional().describe("Optional overrides for NODE_ENV, TZ, CI, NO_COLOR and FORCE_COLOR only."),
       cwd: z.string().optional().describe('Workspace-relative working directory (default "."; use "_worktrees/<name>" to run inside a worktree).'),
       timeout_seconds: z.number().int().min(1).max(5400).optional().describe("Maximum runtime in seconds, 1..5400 (default 1800)."),
-      wait_seconds: z.number().int().min(0).max(60).optional().describe("Optional short-blocking wait (0..60s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call."),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Optional short-blocking wait (0..${MAX_WAIT_SECONDS}s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call.`),
       tail_lines: z.number().int().min(1).max(500).optional().describe("When wait_seconds > 0, number of trailing log lines to include, 1..500 (default 120)."),
     },
   }, (a) => wrap(() => deps.jobs.start({
@@ -315,11 +317,11 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_status", {
     annotations: RO,
     description:
-      "Get job status, exit code, and redacted log tail. Set only_failures=true to search captured logs for likely failures instead of returning the tail. " +
+      `Get job status, exit code, and redacted log tail (optional wait_seconds 0..${MAX_WAIT_SECONDS}). Set only_failures=true to search captured logs for likely failures instead of returning the tail. ` +
       "If log_tail_truncated is true, use job_log with the same job_id to search the captured output. log_cap_reached means capture stopped at 32MiB.",
     inputSchema: {
       job_id: z.string().describe("Job UUID returned by job_start, git_push, or job_list."),
-      wait_seconds: z.number().int().min(0).max(60).optional().describe("Seconds to block waiting for completion, 0..60 (default 0; resolves early when the job ends)."),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Seconds to block waiting for completion, 0..${MAX_WAIT_SECONDS} (default 0; resolves early when the job ends).`),
       only_failures: z.boolean().optional().describe("Search captured logs for common failure markers, returning the first tail_lines matches in log_tail. Heuristic, check exit_code."),
       tail_lines: z.number().int().min(1).max(500).optional().describe("Number of trailing log lines to return, 1..500 (default 120)."),
     },

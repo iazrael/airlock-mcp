@@ -4,7 +4,7 @@
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
-> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 68 条 Vitest 安全与端到端验收用例。
+> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 71 条 Vitest 安全与端到端验收用例。
 
 ## 使用效果
 
@@ -28,7 +28,7 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 | 文件浏览与搜索 | `list_dir`、`read_files`、`search_text` | 只读 (`RO`) | 支持 cwd、单/批量读文件、按 .gitignore 和 glob 搜索 |
 | 文件编辑 | `edit_files`、`create_file` | 可逆写 | 精确匹配、行范围、`dry_run` 和修改行号。全量预检后备份并写入 |
 | 文件删除 | `delete_file` | 破坏性 | 先备份再删除单个普通文件，可按 SHA-256 核对内容 |
-| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 破坏性 | 工作树查询、受控拉取与暂存、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
+| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 破坏性 | 工作树查询、受控拉取/暂存/安全删分支（`-d`）/白名单变基、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
 | 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 直接启动进程，支持短等待、白名单环境变量、日志分页和正则检索 |
 
 - **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、源码原样返回，配置与任务日志流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
@@ -59,7 +59,7 @@ openssl rand -hex 16
 - `PUBLIC_BASE_URL`：公网 HTTPS 基址（如 `https://bridge.example.com`）
 - `MCP_PATH_SECRET`：32+ 位 `[A-Za-z0-9_-]` 随机前缀
 
-可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`ADMIN_TOTP_SECRET`（同意页 6 位 TOTP 密钥，可用 `npm run airlock -- totp-init` 生成）、`REQUIRE_DEPLOYER_AUTH`（设为 `1` 时连 30 分钟临时授权也强制部署者验证）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
+可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`ADMIN_TOTP_SECRET`（同意页 6 位 TOTP 密钥，可用 `npm run airlock -- totp-init` 生成）、`REQUIRE_DEPLOYER_AUTH`（设为 `1` 时连 30 分钟临时授权也强制部署者验证）、`MCP_SESSION_TTL_MS`（MCP 会话空闲超时毫秒数，默认 4 小时）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
 
 ### 3. 构建、测试与启动
 

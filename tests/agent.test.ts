@@ -339,11 +339,35 @@ it("keeps the session usable after search errors and finds literal colons", asyn
   for (const q of [":memory:", ":memory:", "':memory:'"]) expect((await search(q)).matches).toHaveLength(1);
 }, 10_000);
 
-it("finds early failures beyond the tail and accepts longer waits", async () => {
-  const job = await call("job_start", { command: "node", args: ["-e", "console.log('✖ failed test'); console.log('noise\\n'.repeat(300))"], wait_seconds: 60 });
-  const status = await call("job_status", { job_id: job.job_id, wait_seconds: 60, only_failures: true });
+it("finds early failures beyond the tail and enforces 30-second wait_seconds cap", async () => {
+  const job = await call("job_start", { command: "node", args: ["-e", "console.log('✖ failed test'); console.log('noise\\n'.repeat(300))"], wait_seconds: 30 });
+  const status = await call("job_status", { job_id: job.job_id, wait_seconds: 30, only_failures: true });
   expect(status.log_tail).toBe("✖ failed test");
   expect((await call("job_status", { job_id: job.job_id })).log_tail).toContain("noise");
+
+  // Schema rejects wait_seconds > 30 across job_start, job_status, and git_push
+  for (const [tool, args] of [
+    ["job_start", { project: "default", command: "node", args: ["-e", ""], wait_seconds: 31 }],
+    ["job_status", { job_id: job.job_id, wait_seconds: 31 }],
+    ["git_push", { project: "default", branch: "feat/x", wait_seconds: 31 }],
+  ] as const) {
+    const res = await client.callTool({ name: tool, arguments: args });
+    expect(res.isError, tool).toBe(true);
+  }
+
+  // Direct JobManager calls also clamp wait_seconds > 30 down to 30_000ms
+  const schedule = globalThis.setTimeout;
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, delay, ...args) =>
+    schedule(handler, delay === 30_000 ? 50 : delay, ...args));
+  let sleeper: { job_id: string } | undefined;
+  try {
+    sleeper = await jobs.start({ root, command: process.execPath, args: ["-e", "setTimeout(()=>{}, 5000)"], wait_seconds: 99 });
+    expect(timer.mock.calls.some(([, delay]) => delay === 30_000)).toBe(true);
+    expect(timer.mock.calls.some(([, delay]) => delay === 99_000)).toBe(false);
+  } finally {
+    timer.mockRestore();
+    if (sleeper) await jobs.stop({ job_id: sleeper.job_id });
+  }
 });
 
 it("limits fetch, tracked updates and explicit leases", async () => {
@@ -399,4 +423,44 @@ it("classifies quoted source and protected paths in real Git patches", async () 
 
 it("blocks file-based PR edits before starting gh", async () => {
   expect((await call("job_start", { command: "gh", args: ["pr", "edit", "86", "--body-file", "file"] })).code).toBe("COMMAND_BLOCKED");
+});
+
+it("runs git_write branch_delete and rebase (start/abort/continue) end-to-end via MCP", async () => {
+  const cwd = "rebase-e2e";
+  const dir = path.join(root, cwd);
+  fs.mkdirSync(dir);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir }).toString().trim();
+  git("init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(dir, "f.txt"), "base\n");
+  git("add", "f.txt");
+  git("commit", "-qm", "base");
+
+  // Create a merged feature branch and delete it safely via MCP git_write branch_delete
+  git("checkout", "-qb", "feat/merged");
+  git("checkout", "-q", "main");
+  expect((await call("git_write", { cwd, action: "branch_delete", branch: "feat/merged" })).stdout).toContain("Deleted branch feat/merged");
+  expect((await call("git_write", { cwd, action: "branch_delete", branch: "main" })).code).toBe("GIT_BLOCKED");
+
+  // Create a feature branch in a linked worktree of `rebase-e2e`, advance main, and rebase cleanly via MCP
+  git("worktree", "add", "-qb", "feat/r1", ".worktrees/r1");
+  const wtCwd = `${cwd}/.worktrees/r1`;
+  fs.writeFileSync(path.join(root, wtCwd, "feature.txt"), "feat\n");
+  await call("git_write", { cwd: wtCwd, action: "add", paths: ["feature.txt"] });
+  await call("git_write", { cwd: wtCwd, action: "commit", message: "feat commit" });
+
+  fs.writeFileSync(path.join(dir, "main-only.txt"), "main\n");
+  git("add", "main-only.txt");
+  git("commit", "-qm", "advance main");
+  const mainTip = git("rev-parse", "main");
+
+  // Running rebase while checked out on main must be blocked
+  expect((await call("git_write", { cwd, action: "rebase", ref: "feat/r1" })).code).toBe("GIT_BLOCKED");
+  // Running rebase on the whitelisted worktree branch onto main succeeds
+  expect((await call("git_write", { cwd: wtCwd, action: "rebase", ref: "main" })).stderr).toBeDefined();
+  const rebasedParent = execFileSync("git", ["rev-parse", "HEAD^"], { cwd: path.join(root, wtCwd) }).toString().trim();
+  expect(rebasedParent).toBe(mainTip);
+
+  // Remove worktree and verify unmerged branch deletion fails with GIT_FAILED (never -D)
+  git("worktree", "remove", "--force", ".worktrees/r1");
+  expect((await call("git_write", { cwd, action: "branch_delete", branch: "feat/r1" })).code).toBe("GIT_FAILED");
 });

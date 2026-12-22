@@ -32,11 +32,19 @@ export interface BridgeConfig {
   jobHomeRoot?: string;
   /** 可控时钟（测试用，默认 Date.now） */
   now?: () => number;
+  /** MCP 会话空闲 TTL（毫秒，默认 4 小时；可用 MCP_SESSION_TTL_MS 覆盖） */
+  sessionTtlMs?: number;
+  /** 会话回收扫描间隔（毫秒，默认 60s；测试可缩短） */
+  sweepIntervalMs?: number;
   host?: string;
   port: number;
 }
 
-const SESSION_TTL_MS = 30 * 60 * 1000;
+export const DEFAULT_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
+const SSE_KEEPALIVE_MS = 15_000;
+const HTTP_KEEPALIVE_TIMEOUT_MS = 65_000;
+const HTTP_HEADERS_TIMEOUT_MS = 70_000;
 const HOUSEKEEPING_INTERVAL_MS = 30 * 60 * 1000;
 const ASSETS_DIR = new URL("../assets/", import.meta.url);
 
@@ -61,6 +69,7 @@ const STATIC_ASSETS: Record<"favicon" | "icon128" | "icon64", StaticAsset> = {
 interface SessionEntry {
   transport: StreamableHTTPServerTransport;
   lastSeen: number;
+  inFlight: number;
   grantId?: string;
   clientId: string;
 }
@@ -247,22 +256,23 @@ export function createBridge(cfg: BridgeConfig) {
   };
   runHousekeeping();
 
+  const sessionTtlMs = cfg.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const sweep = setInterval(() => {
     for (const [id, s] of sessions) {
-      if (now() - s.lastSeen > SESSION_TTL_MS) {
+      if (s.inFlight === 0 && now() - s.lastSeen > sessionTtlMs) {
         sessions.delete(id);
         void s.transport.close();
       }
     }
-  }, 60_000);
+  }, cfg.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
   sweep.unref();
 
   const housekeeping = setInterval(runHousekeeping, HOUSEKEEPING_INTERVAL_MS);
   housekeeping.unref();
 
-  const rpcError = (res: http.ServerResponse, status: number, message: string) => {
+  const rpcError = (res: http.ServerResponse, status: number, message: string, code = -32000) => {
     res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }));
+    res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
   };
 
   async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -311,18 +321,26 @@ export function createBridge(cfg: BridgeConfig) {
         auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, body as Record<string, unknown>);
       }
       if (entry) {
+        entry.inFlight++;
         entry.lastSeen = now();
-        return entry.transport.handleRequest(req, res, body);
+        try {
+          return await entry.transport.handleRequest(req, res, body);
+        } finally {
+          entry.inFlight--;
+          entry.lastSeen = now();
+        }
       }
-      if (!sid && isInitializeRequest(body)) {
+      if (isInitializeRequest(body)) {
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
+          enableJsonResponse: true,
+          keepAliveMs: SSE_KEEPALIVE_MS,
           onsessioninitialized: (id: string) => {
             if (tokenRec.grantId && oauth.getGrant(tokenRec.grantId)?.status !== "active") {
               void transport.close();
               return;
             }
-            sessions.set(id, { transport, lastSeen: now(), grantId: tokenRec.grantId, clientId: tokenRec.clientId });
+            sessions.set(id, { transport, lastSeen: now(), inFlight: 0, grantId: tokenRec.grantId, clientId: tokenRec.clientId });
           },
         });
         transport.onclose = () => {
@@ -332,15 +350,23 @@ export function createBridge(cfg: BridgeConfig) {
         await server.connect(transport);
         return transport.handleRequest(req, res, body);
       }
-      return rpcError(res, 400, "Missing or unknown mcp-session-id");
+      if (sidStr) return rpcError(res, 404, "Session not found", -32001);
+      return rpcError(res, 400, "Missing mcp-session-id");
     }
 
-    if (!entry) return rpcError(res, 400, "Missing or unknown mcp-session-id");
+    if (!sidStr) return rpcError(res, 400, "Missing mcp-session-id");
+    if (!entry) return rpcError(res, 404, "Session not found", -32001);
     entry.lastSeen = now();
-    if (req.method === "GET") return entry.transport.handleRequest(req, res);
+    if (req.method === "GET") {
+      // Replace any half-open standalone SSE stream on reconnect instead of returning 409 Conflict.
+      if ((req.headers.accept ?? "").includes("text/event-stream")) {
+        entry.transport.closeStandaloneSSEStream();
+      }
+      return entry.transport.handleRequest(req, res);
+    }
     if (req.method === "DELETE") {
       await entry.transport.handleRequest(req, res);
-      sessions.delete(sidStr!);
+      sessions.delete(sidStr);
       return;
     }
     res.writeHead(405).end();
@@ -437,6 +463,11 @@ export function createBridge(cfg: BridgeConfig) {
     }
   });
 
+  // Keep Node's idle keep-alive above Cloudflare Tunnel's connection pool reuse window
+  // (default 5s races with upstream pooling and triggers transient 502s).
+  server.keepAliveTimeout = HTTP_KEEPALIVE_TIMEOUT_MS;
+  server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+
   const cleanupSocket = () => {
     try {
       fs.unlinkSync(adminSocketPath);
@@ -489,7 +520,9 @@ export function createBridge(cfg: BridgeConfig) {
       await jobs.stopAll();
       for (const s of sessions.values()) await s.transport.close();
       sessions.clear();
+      server.closeIdleConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
+      adminServer.closeIdleConnections?.();
       await new Promise<void>((r) => adminServer.close(() => r()));
       cleanupSocket();
     },

@@ -38,7 +38,8 @@ export function validatePushBranch(branch: string, pushPrefixes: string[] = DEFA
 }
 
 export type GitReadAction = "status" | "diff" | "log" | "show" | "worktree_list" | "remote_head";
-export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commit" | "fetch";
+export type GitWriteAction = "worktree_add" | "worktree_remove" | "add" | "commit" | "fetch" | "branch_delete" | "rebase";
+export type GitRebaseOp = "start" | "continue" | "abort";
 
 export interface GitPushInput {
   branch: string;
@@ -68,6 +69,7 @@ export interface GitWriteInput {
   update_tracked?: boolean;
   message?: string;
   ref?: string;
+  rebase_op?: GitRebaseOp;
 }
 
 function cleanGitEnv(extraEnv: Record<string, string> = {}): Record<string, string> {
@@ -283,8 +285,63 @@ function resolveTargetPaths(
   });
 }
 
+async function gitCommitIdentityEnv(cwd: string): Promise<Record<string, string>> {
+  return (await hasGitUserEmail(cwd))
+    ? {}
+    : {
+      GIT_AUTHOR_NAME: "airlock-mcp",
+      GIT_AUTHOR_EMAIL: "airlock@localhost",
+      GIT_COMMITTER_NAME: "airlock-mcp",
+      GIT_COMMITTER_EMAIL: "airlock@localhost",
+    };
+}
+
+async function readCurrentBranch(cwd: string, extraEnv: Record<string, string>): Promise<string | null> {
+  try {
+    const { stdout } = await run("git", ["-c", "core.hooksPath=/dev/null", "symbolic-ref", "--quiet", "--short", "HEAD"], {
+      cwd,
+      env: cleanGitEnv(extraEnv),
+      timeout: 5000,
+    });
+    const name = stdout.trim();
+    return name.length > 0 ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readActiveRebaseHeadName(cwd: string, extraEnv: Record<string, string>): Promise<string | null> {
+  for (const rel of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
+    try {
+      const { stdout } = await run("git", ["-c", "core.hooksPath=/dev/null", "rev-parse", "--git-path", rel], {
+        cwd,
+        env: cleanGitEnv(extraEnv),
+        timeout: 5000,
+      });
+      const fullPath = path.resolve(cwd, stdout.trim());
+      if (fs.existsSync(fullPath)) {
+        return fs.readFileSync(fullPath, "utf8").trim();
+      }
+    } catch {
+      // ignore missing git-path
+    }
+  }
+  return null;
+}
+
+function validateRebaseTargetRef(ref: string, pushPrefixes: string[]): void {
+  guardWord(ref, "ref");
+  if (!ref || ref.includes("..") || ref.includes(":")) {
+    throw new BridgeError("GIT_BLOCKED", `rebase target ref "${ref}" is not allowed`);
+  }
+  const targetBranch = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+  if (targetBranch !== "main" && targetBranch !== "master") {
+    validatePushBranch(targetBranch, pushPrefixes);
+  }
+}
+
 const READ_ACTIONS = new Set<string>(["status", "diff", "log", "show", "worktree_list", "remote_head"]);
-const WRITE_ACTIONS = new Set<string>(["worktree_add", "worktree_remove", "add", "commit", "fetch"]);
+const WRITE_ACTIONS = new Set<string>(["worktree_add", "worktree_remove", "add", "commit", "fetch", "branch_delete", "rebase"]);
 
 export async function gitRead(root: string, input: GitReadInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
@@ -386,6 +443,7 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
 export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
   if (input.update_tracked && action !== "add") throw new BridgeError("GIT_BLOCKED", "update_tracked requires add");
+  if (input.rebase_op !== undefined && action !== "rebase") throw new BridgeError("GIT_BLOCKED", "rebase_op requires rebase");
   if (!WRITE_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `write action "${action}" is not supported`);
   if (!input.cwd) throw new BridgeError("PATH_INVALID", 'cwd is required for git_write (pass "." for the workspace root or a worktree path like ".worktrees/feat")');
   if (input.ref !== undefined) guardWord(input.ref, "ref");
@@ -444,15 +502,78 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
     case "commit": {
       const dir = resolveExistingDir(root, input.cwd, true);
       if (!input.message) throw new BridgeError("GIT_BLOCKED", "message required for commit");
-      const ident: Record<string, string> = (await hasGitUserEmail(dir))
-        ? {}
-        : {
-          GIT_AUTHOR_NAME: "airlock-mcp",
-          GIT_AUTHOR_EMAIL: "airlock@localhost",
-          GIT_COMMITTER_NAME: "airlock-mcp",
-          GIT_COMMITTER_EMAIL: "airlock@localhost",
-        };
+      const ident = await gitCommitIdentityEnv(dir);
       return git(dir, ["commit", "-m", input.message], ident);
+    }
+    case "branch_delete": {
+      const dir = resolveExistingDir(realRoot, input.cwd, true);
+      const branch = input.branch;
+      if (!branch || input.ref !== undefined || input.paths !== undefined || input.message !== undefined) {
+        throw new BridgeError("GIT_BLOCKED", "branch_delete requires one branch");
+      }
+      validatePushBranch(branch, pushPrefixes);
+      const ceiling = path.dirname(realRoot);
+      const extraEnv: Record<string, string> = ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
+      // Safe merged-only delete (`-d`), never force delete (`-D`).
+      return git(dir, ["branch", "-d", "--", branch], extraEnv, 15_000);
+    }
+    case "rebase": {
+      const dir = resolveExistingDir(realRoot, input.cwd, true);
+      const op = input.rebase_op ?? "start";
+      if (op !== "start" && op !== "continue" && op !== "abort") {
+        throw new BridgeError("GIT_BLOCKED", `rebase_op "${op}" is not supported`);
+      }
+      if (input.branch !== undefined || input.paths !== undefined || input.message !== undefined) {
+        throw new BridgeError("GIT_BLOCKED", "rebase does not accept branch, paths, or message");
+      }
+      const ceiling = path.dirname(realRoot);
+      const ceilingEnv: Record<string, string> = ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
+      const nonInteractiveEnv: Record<string, string> = {
+        ...ceilingEnv,
+        GIT_EDITOR: "true",
+        GIT_SEQUENCE_EDITOR: "true",
+      };
+      if (op === "start") {
+        if (!input.ref) throw new BridgeError("GIT_BLOCKED", 'rebase requires ref when rebase_op is "start"');
+        validateRebaseTargetRef(input.ref, pushPrefixes);
+        const currentBranch = await readCurrentBranch(dir, ceilingEnv);
+        if (!currentBranch) {
+          throw new BridgeError("GIT_BLOCKED", "rebase requires an active whitelisted branch (not detached HEAD)");
+        }
+        try {
+          validatePushBranch(currentBranch, pushPrefixes);
+        } catch {
+          throw new BridgeError(
+            "GIT_BLOCKED",
+            `rebase only allows running on a whitelisted branch "<prefix>/<name>" (prefixes: ${pushPrefixes.join("|")}; never main/master)`,
+          );
+        }
+        const ident = await gitCommitIdentityEnv(dir);
+        return git(dir, ["rebase", "--", input.ref], { ...nonInteractiveEnv, ...ident }, 30_000);
+      }
+      if (input.ref !== undefined) {
+        throw new BridgeError("GIT_BLOCKED", 'ref is only allowed when rebase_op is "start"');
+      }
+      const activeHead = await readActiveRebaseHeadName(dir, ceilingEnv);
+      if (activeHead !== null) {
+        if (!activeHead.startsWith("refs/heads/")) {
+          throw new BridgeError("GIT_BLOCKED", "rebase continue/abort only allows a whitelisted branch");
+        }
+        const activeBranch = activeHead.slice("refs/heads/".length);
+        try {
+          validatePushBranch(activeBranch, pushPrefixes);
+        } catch {
+          throw new BridgeError(
+            "GIT_BLOCKED",
+            `rebase continue/abort only allows a whitelisted branch "<prefix>/<name>" (prefixes: ${pushPrefixes.join("|")}; never main/master)`,
+          );
+        }
+      }
+      if (op === "continue") {
+        const ident = await gitCommitIdentityEnv(dir);
+        return git(dir, ["rebase", "--continue"], { ...nonInteractiveEnv, ...ident }, 30_000);
+      }
+      return git(dir, ["rebase", "--abort"], nonInteractiveEnv, 15_000);
     }
   }
 }

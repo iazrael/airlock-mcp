@@ -57,6 +57,17 @@ function parseBoolFlag(name: string, raw: string | undefined): boolean {
   process.exit(1);
 }
 
+/** 解析 MCP_SESSION_TTL_MS：正整数毫秒（至少 60_000ms），未设置时使用默认 4 小时 */
+function parseSessionTtlMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const v = Number(raw.trim());
+  if (!Number.isSafeInteger(v) || v < 60_000) {
+    console.error(`MCP_SESSION_TTL_MS: expected integer >= 60000 (ms), got "${raw.trim()}"`);
+    process.exit(1);
+  }
+  return v;
+}
+
 const bridge = createBridge({
   workspaceRoot: required("WORKSPACE_ROOT"),
   workspaceRoots: parseRoots(process.env.WORKSPACE_ROOTS),
@@ -65,6 +76,7 @@ const bridge = createBridge({
   pathSecret: required("MCP_PATH_SECRET"),
   adminTotpSecret: process.env.ADMIN_TOTP_SECRET?.trim() || undefined,
   requireDeployerAuth: parseBoolFlag("REQUIRE_DEPLOYER_AUTH", process.env.REQUIRE_DEPLOYER_AUTH),
+  sessionTtlMs: parseSessionTtlMs(process.env.MCP_SESSION_TTL_MS),
   dataDir: path.resolve(process.env.DATA_DIR ?? "./data"),
   host: process.env.HOST ?? "127.0.0.1",
   port: Number(process.env.PORT ?? 8787),

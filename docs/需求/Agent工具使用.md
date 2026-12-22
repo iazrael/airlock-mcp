@@ -33,7 +33,7 @@
 
 ## 找到长日志中间的错误
 
-`job_start`、`job_status` 和 `git_push` 的 `wait_seconds` 最多 60 秒。客户端请求超时为 60 秒时建议传 55。普通任务的 `os.homedir()` 指向隔离目录，查不到宿主用户目录里的 CLI。
+`job_start`、`job_status` 和 `git_push` 的 `wait_seconds` 上限统一为 30 秒（`0..30`，为 60 秒 RPC/代理超时留出安全余量）。普通任务的 `os.homedir()` 指向隔离目录，查不到宿主用户目录里的 CLI。
 
 给 `job_status` 传 `only_failures: true`，可从已采集日志开头找出含 ✖、FAIL、Error 等标记的前 `tail_lines` 行。结果在 `log_tail`，可能误报或漏报，任务成败看退出码。
 
@@ -48,6 +48,8 @@
 - `git_read(action="diff", cwd=".", check=true)` 运行 `git diff --check` 检查尾随空白和冲突标记，返回 `ok` 与严格打码后的输出，不能与 `stat_only` 同时传。
 - `git_write(action="fetch", cwd=".", branch="main")` 只从 origin 更新指定的 main、master 或白名单分支的远端跟踪引用。工作区内容不变。
 - `git_write(action="add", cwd=".", update_tracked=true)` 暂存该目录内已跟踪文件的修改和删除。不要同时传 paths。遇到受保护路径整批拒绝。
+- `git_write(action="branch_delete", cwd=".", branch="feat/example")` 安全删除已合入的白名单本地分支（仅 `-d`，禁止 `-D` 与 `main`/`master`）。
+- `git_write(action="rebase", cwd=".worktrees/example", ref="main")` 在白名单开发分支上非交互变基到 `main`/`master`/`origin/main`/`origin/master` 或白名单分支（严禁在主分支运行）；遇冲突可配合 `edit_files` + `git_write(add)` 后传 `rebase_op="continue"` 续跑，或 `rebase_op="abort"` 回滚。
 - 用 `job_start` 执行 `gh`，例如 `["pr","edit","86","--title","新标题","--body","新正文"]`。可省略 PR 编号使用当前分支。只允许直接传标题或正文，禁止从文件读取。
 
 ## 推送较慢的分支

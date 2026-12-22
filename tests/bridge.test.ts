@@ -994,6 +994,67 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
     g("config", "remote.origin.receivepack", "sh -c 'sleep 10'");
     await expect(gitPush(pushRepo, { cwd: ".worktrees/mem", branch: "feat/bot-memory", timeout_seconds: 1 })).rejects.toThrow(/GIT_TIMEOUT/);
   });
+
+  it("git_write branch_delete (-d only) and rebase (start/continue/abort) enforce branch/ref whitelists", async () => {
+    const rbRepo = fs.mkdtempSync(path.join(tmp, "git-rebase-repo-"));
+    const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...a], { cwd: rbRepo, encoding: "utf8" }).trim();
+    g("init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(rbRepo, "shared.txt"), "line1\n");
+    g("add", "shared.txt");
+    g("commit", "-q", "-m", "base");
+
+    // branch_delete: merged whitelisted branch succeeds, unmerged fails (-d never -D), protected/bad shapes blocked
+    g("branch", "feat/merged-ok");
+    await gitWrite(rbRepo, { action: "branch_delete", cwd: ".", branch: "feat/merged-ok" });
+    expect(g("branch", "--list", "feat/merged-ok")).toBe("");
+
+    await gitWrite(rbRepo, { action: "worktree_add", cwd: ".worktrees/conflict", branch: "fix/conflict" });
+    const wt = path.join(rbRepo, ".worktrees", "conflict");
+    fs.writeFileSync(path.join(wt, "shared.txt"), "from-branch\n");
+    await gitWrite(rbRepo, { action: "add", cwd: ".worktrees/conflict", paths: ["shared.txt"] });
+    await gitWrite(rbRepo, { action: "commit", cwd: ".worktrees/conflict", message: "branch edit" });
+
+    // Advance main on the same file to trigger a real rebase conflict
+    fs.writeFileSync(path.join(rbRepo, "shared.txt"), "from-main\n");
+    g("add", "shared.txt");
+    g("commit", "-q", "-m", "main edit");
+
+    // Unmerged branch cannot be deleted (even after removing worktree) — test on another unmerged branch
+    g("checkout", "-qb", "feat/unmerged");
+    fs.writeFileSync(path.join(rbRepo, "u.txt"), "u\n");
+    g("add", "u.txt");
+    g("commit", "-q", "-m", "unmerged commit");
+    g("checkout", "-q", "main");
+    await expect(gitWrite(rbRepo, { action: "branch_delete", cwd: ".", branch: "feat/unmerged" })).rejects.toThrow(/GIT_FAILED/);
+    expect(g("branch", "--list", "feat/unmerged")).toContain("feat/unmerged");
+
+    for (const bad of ["main", "master", "feature/x", "-D", "feat/a..b"]) {
+      await expect(gitWrite(rbRepo, { action: "branch_delete", cwd: ".", branch: bad }), bad).rejects.toThrow(/GIT_BLOCKED/);
+    }
+    await expect(gitWrite(rbRepo, { action: "branch_delete", cwd: ".", branch: "feat/unmerged", ref: "main" })).rejects.toThrow(/GIT_BLOCKED/);
+
+    // rebase guards: main branch, detached HEAD, bad target refs, mismatched params
+    await expect(gitWrite(rbRepo, { action: "rebase", cwd: ".", ref: "feat/unmerged" })).rejects.toThrow(/GIT_BLOCKED/);
+    for (const badRef of ["--exec=id", "HEAD~1", "feature/x", "main..HEAD", "origin/"]) {
+      await expect(gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict", ref: badRef }), badRef).rejects.toThrow(/GIT_BLOCKED/);
+    }
+    await expect(gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict" })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict", rebase_op: "continue", ref: "main" })).rejects.toThrow(/GIT_BLOCKED/);
+    await expect(gitWrite(rbRepo, { action: "add", cwd: ".", paths: ["shared.txt"], rebase_op: "start" })).rejects.toThrow(/GIT_BLOCKED/);
+
+    // Conflicting rebase: start fails with GIT_FAILED, abort restores clean state
+    await expect(gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict", ref: "main" })).rejects.toThrow(/GIT_FAILED/);
+    await gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict", rebase_op: "abort" });
+    expect(fs.readFileSync(path.join(wt, "shared.txt"), "utf8")).toBe("from-branch\n");
+
+    // Restart conflict, resolve, stage, and continue (without repo user.email -> exercises identity fallback)
+    await expect(gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict", ref: "main" })).rejects.toThrow(/GIT_FAILED/);
+    fs.writeFileSync(path.join(wt, "shared.txt"), "resolved\n");
+    await gitWrite(rbRepo, { action: "add", cwd: ".worktrees/conflict", paths: ["shared.txt"] });
+    await gitWrite(rbRepo, { action: "rebase", cwd: ".worktrees/conflict", rebase_op: "continue" });
+    expect(fs.readFileSync(path.join(wt, "shared.txt"), "utf8")).toBe("resolved\n");
+    expect(execFileSync("git", ["rev-parse", "HEAD^"], { cwd: wt, encoding: "utf8" }).trim()).toBe(g("rev-parse", "main"));
+  });
 });
 
 describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
@@ -1102,11 +1163,17 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["git_read", "check=true"],
         ["git_write", "fetch"],
         ["git_write", "update_tracked"],
+        ["git_write", "branch_delete"],
+        ["git_write", "rebase"],
+        ["git_write", "rebase_op"],
         ["git_push", "force_with_lease"],
         ["git_push", "job_status"],
+        ["git_push", "max wait_seconds: 30"],
         ["job_start", "pr edit"],
         ["job_start", "os.homedir()"],
+        ["job_start", "1..30"],
         ["job_status", "only_failures"],
+        ["job_status", "0..30"],
         ["job_start", "--repo"],
         ["job_status", "job_log"],
         ["job_log", "is_regex"],
@@ -1161,8 +1228,139 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_files" && l.project === "default")).toBe(true);
       expect(audit.some((l) => l.method === "tools/call" && l.tool === "list_projects")).toBe(true);
 
+      // enableJsonResponse: POST /mcp returns direct application/json instead of chunked SSE
+      expect(init.headers.get("content-type")).toContain("application/json");
+
       const nosid = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/list" });
       expect(nosid.status).toBe(400);
+
+      // Unknown mcp-session-id returns 404 (-32001) per MCP Streamable HTTP spec so clients re-initialize cleanly
+      const unknownPost = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/list" }, "00000000-0000-0000-0000-000000000000");
+      expect(unknownPost.status).toBe(404);
+      expect((await unknownPost.json()).error).toMatchObject({ code: -32001, message: "Session not found" });
+
+      const unknownGet = await fetch(o + P + "/mcp", {
+        method: "GET",
+        headers: { Accept: "text/event-stream", Authorization: `Bearer ${tok.access_token}`, "mcp-session-id": "00000000-0000-0000-0000-000000000000" },
+      });
+      expect(unknownGet.status).toBe(404);
+    } finally {
+      await bridge.close();
+    }
+  }, 20000);
+
+  it("recovers from expired sessions (404 + stale-sid re-init), takes over half-open GET SSE without 409, and shields in-flight calls from sweep", async () => {
+    let clk = Date.parse("2026-12-22T05:00:00.000Z");
+    const bridge = createBridge({
+      workspaceRoot: ws,
+      publicBaseUrl: BASE,
+      pathSecret: S,
+      dataDir: path.join(tmp, "e2e-session-resilience"),
+      backupDir: ctx.backupDir,
+      jobTempRoot: path.join(tmp, "e2e-sr-jobs"),
+      jobHomeRoot: path.join(tmp, "e2e-sr-homes"),
+      sessionTtlMs: 200,
+      sweepIntervalMs: 40,
+      now: () => clk,
+      port: 0,
+    });
+    await bridge.listen();
+    const addr = bridge.server.address() as { port: number };
+    const o = `http://127.0.0.1:${addr.port}`;
+    try {
+      // HTTP keep-alive timeouts stay above Cloudflare Tunnel's pool reuse window
+      expect(bridge.server.keepAliveTimeout).toBe(65_000);
+      expect(bridge.server.headersTimeout).toBe(70_000);
+
+      const reg = await (await fetch(o + P + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+      })).json();
+      const verifier = "r".repeat(50);
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const g = await fetch(`${o}${P}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256" })}`);
+      const cookie = g.headers.get("set-cookie")!.split(";")[0];
+      const html = await g.text();
+      const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+      const p = await fetch(o + P + "/oauth/authorize", {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+        body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve" }),
+      });
+      const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
+      const tok = await (await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: reg.client_id }),
+      })).json();
+
+      const rpc = (body: unknown, sid?: string) => fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${tok.access_token}`, ...(sid ? { "mcp-session-id": sid } : {}) },
+        body: JSON.stringify(body),
+      });
+
+      const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+      expect(init.status).toBe(200);
+      expect(init.headers.get("content-type")).toContain("application/json");
+      const sid = init.headers.get("mcp-session-id")!;
+      await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+
+      // Half-open GET SSE takeover: opening a second GET SSE replaces the first cleanly instead of 409 Conflict
+      const sse1 = await fetch(o + P + "/mcp", {
+        method: "GET",
+        headers: { Accept: "text/event-stream", Authorization: `Bearer ${tok.access_token}`, "mcp-session-id": sid },
+      });
+      expect(sse1.status).toBe(200);
+      const r1 = sse1.body!.getReader();
+
+      const sse2 = await fetch(o + P + "/mcp", {
+        method: "GET",
+        headers: { Accept: "text/event-stream", Authorization: `Bearer ${tok.access_token}`, "mcp-session-id": sid },
+      });
+      expect(sse2.status).toBe(200);
+      expect((await r1.read()).done).toBe(true);
+      await sse2.body!.cancel();
+
+      // In-flight POST shields the session from TTL sweep even if clk advances past sessionTtlMs mid-request
+      const inFlightReq = rpc({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "job_start",
+          arguments: { project: "default", command: process.execPath, args: ["-e", "setTimeout(() => console.log('done'), 220)"], wait_seconds: 2 },
+        },
+      }, sid);
+      await new Promise<void>((r) => setTimeout(r, 60));
+      clk += 500; // exceeds sessionTtlMs=200 while request is still in-flight
+      await new Promise<void>((r) => setTimeout(r, 90)); // allow sweep interval (40ms) to fire
+      const inFlightRes = await inFlightReq;
+      expect(inFlightRes.status).toBe(200);
+      const inFlightPayload = await inFlightRes.json();
+      expect(JSON.parse(inFlightPayload.result.content[0].text).status).toBe("completed");
+
+      // Once idle past sessionTtlMs, sweep evicts the session -> subsequent POST/DELETE return 404 (-32001)
+      clk += 500;
+      await new Promise<void>((r) => setTimeout(r, 100));
+      const expiredPost = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/list" }, sid);
+      expect(expiredPost.status).toBe(404);
+      expect((await expiredPost.json()).error).toMatchObject({ code: -32001, message: "Session not found" });
+
+      const expiredDel = await fetch(o + P + "/mcp", {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${tok.access_token}`, "mcp-session-id": sid },
+      });
+      expect(expiredDel.status).toBe(404);
+
+      // Re-initializing even while carrying the stale expired sid succeeds with a brand-new session id
+      const reinit = await rpc({ jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } }, sid);
+      expect(reinit.status).toBe(200);
+      const newSid = reinit.headers.get("mcp-session-id")!;
+      expect(newSid).toBeTruthy();
+      expect(newSid).not.toBe(sid);
     } finally {
       await bridge.close();
     }

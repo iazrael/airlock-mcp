@@ -12,6 +12,7 @@ import { DEFAULT_PUSH_PREFIXES, MAX_GIT_BUFFER_BYTES, MAX_GIT_OUTPUT_CHARS, prep
 export { DEFAULT_PUSH_PREFIXES };
 
 const MAX_CONCURRENT = 3;
+export const MAX_WAIT_SECONDS = 30;
 const DEFAULT_GIT_PUSH_WAIT_S = 20;
 const MAX_LOG_BYTES = 32 * 1024 * 1024;
 const MAX_TAIL_READ_BYTES = 1024 * 1024;
@@ -283,7 +284,7 @@ export class JobManager {
       throw new BridgeError("CWD_NOT_FOUND", `working directory not found: ${safeCwd.rel || "."}`);
     }
     const timeoutS = Math.min(Math.max(input.timeout_seconds ?? 1800, 1), MAX_TIMEOUT_S);
-    const waitS = Math.min(Math.max(input.wait_seconds ?? 0, 0), 60);
+    const waitS = Math.min(Math.max(input.wait_seconds ?? 0, 0), MAX_WAIT_SECONDS);
 
     const id = randomUUID();
     const dirName = `mcp-job-${randomUUID()}`;
@@ -453,7 +454,7 @@ export class JobManager {
 
   async status(input: { job_id: string; wait_seconds?: number; tail_lines?: number; only_failures?: boolean }) {
     const job = this.get(input.job_id);
-    const wait = Math.min(Math.max(input.wait_seconds ?? 0, 0), 60);
+    const wait = Math.min(Math.max(input.wait_seconds ?? 0, 0), MAX_WAIT_SECONDS);
     const tail = Math.min(Math.max(input.tail_lines ?? 120, 1), 500);
     if (job.status === "running" && wait > 0) {
       let t: NodeJS.Timeout;
