@@ -4,7 +4,7 @@
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
-> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 65 条 Vitest 安全与端到端验收用例。
+> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 68 条 Vitest 安全与端到端验收用例。
 
 ## 使用效果
 
@@ -18,7 +18,7 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 
 ## 核心能力
 
-- **隐蔽前缀 + OAuth 2.1 分级授权与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。默认仅本次使用（30 分钟），支持在同意页显式开启后台续期（闲置 30 天 / 最长 90 天上限），并可通过本机 CLI（`npm run airlock -- grants list / revoke <grantId>`、`clients list`、`audit`）免重启查看或单独断开连接。
+- **隐蔽前缀 + OAuth 2.1 分级授权、部署者验证与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。默认仅本次使用（30 分钟），开启后台续期（闲置 30 天 / 最长 90 天上限）须经部署者验证（可选 6 位 TOTP `ADMIN_TOTP_SECRET` 或本机 CLI `npm run airlock -- approve-code` 一次性批准码；支持 `REQUIRE_DEPLOYER_AUTH=1` 严格准入），并可通过本机 CLI（`grants list / revoke`、`clients list`、`audit`）免重启查看或单独断开连接。
 - **多工作区路由**：通过 `WORKSPACE_ROOT`（保留别名 `default`）和 `WORKSPACE_ROOTS` 隔离暴露多个本地项目；每个路径工具必选 `project`，未知项目直接报错。
 - **15 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
 
@@ -59,7 +59,7 @@ openssl rand -hex 16
 - `PUBLIC_BASE_URL`：公网 HTTPS 基址（如 `https://bridge.example.com`）
 - `MCP_PATH_SECRET`：32+ 位 `[A-Za-z0-9_-]` 随机前缀
 
-可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
+可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`ADMIN_TOTP_SECRET`（同意页 6 位 TOTP 密钥，可用 `npm run airlock -- totp-init` 生成）、`REQUIRE_DEPLOYER_AUTH`（设为 `1` 时连 30 分钟临时授权也强制部署者验证）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
 
 ### 3. 构建、测试与启动
 

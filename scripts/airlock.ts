@@ -2,6 +2,7 @@ import "dotenv/config";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildOtpAuthUri, generateTotpSecret } from "../src/auth/totp.js";
 
 interface AdminResponse {
   status: number;
@@ -57,6 +58,8 @@ function usage(): string {
     "  npm run airlock -- grants revoke <grantId> [--json]",
     "  npm run airlock -- clients list [--json]",
     "  npm run airlock -- audit [--grant <id>] [--client <nameOrId>] [--limit <n>] [--json]",
+    "  npm run airlock -- approve-code [--json]",
+    "  npm run airlock -- totp-init [--label <name>] [--json]",
     "",
     "通用参数:",
     "  --socket <path>   指定管理 socket 路径（默认 <DATA_DIR>/admin.sock）",
@@ -82,7 +85,7 @@ export async function runCli(
       endOfOpts = true;
     } else if (a === "--all" || a === "--json" || a === "-h" || a === "--help") {
       flags.set(a, true);
-    } else if (a === "--socket" || a === "--grant" || a === "--client" || a === "--limit") {
+    } else if (a === "--socket" || a === "--grant" || a === "--client" || a === "--limit" || a === "--label") {
       const v = argv[i + 1];
       if (v === undefined) {
         err(`参数 ${a} 缺少取值`);
@@ -121,6 +124,50 @@ export async function runCli(
       return null;
     }
   };
+
+  if (group === "totp-init") {
+    const label = (flags.get("--label") as string | undefined) || "Airlock";
+    const secret = generateTotpSecret();
+    const uri = buildOtpAuthUri(secret, label);
+    if (asJson) {
+      out(JSON.stringify({ secret, uri, envLine: `ADMIN_TOTP_SECRET=${secret}` }, null, 2));
+      return 0;
+    }
+    out(
+      [
+        "已生成新的部署者 TOTP 密钥（RFC 6238，SHA1 / 6 位 / 30 秒）：",
+        "",
+        `  ADMIN_TOTP_SECRET=${secret}`,
+        "",
+        "导入 1Password / Google Authenticator 的 URI：",
+        `  ${uri}`,
+        "",
+        "将其写入 .env 后执行 npm run pm2:restart 生效；不要把密钥贴到公开渠道。",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (group === "approve-code") {
+    const res = await call("POST", "/admin/approve-code");
+    if (!res) return 1;
+    if (res.status !== 200) {
+      err(`签发一次性批准码失败 (HTTP ${res.status}): ${JSON.stringify(res.body)}`);
+      return 1;
+    }
+    if (asJson) {
+      out(JSON.stringify(res.body, null, 2));
+      return 0;
+    }
+    out(
+      [
+        `本机一次性批准码: ${res.body.code}`,
+        `有效期至:         ${fmtTs(res.body.expiresAt)}（单次有效）`,
+        "在 OAuth 同意页填入该批准码即可验证部署者身份并允许开启「记住此连接」。",
+      ].join("\n"),
+    );
+    return 0;
+  }
 
   if (group === "grants" && action === "list") {
     const res = await call("GET", flags.has("--all") ? "/grants?all=1" : "/grants");
@@ -277,6 +324,8 @@ export async function runCli(
         e.tool ? `tool=${e.tool}` : "",
         e.project ? `project=${e.project}` : "",
         e.mode ? `mode=${e.mode}` : "",
+        e.verifiedBy ? `verifiedBy=${e.verifiedBy}` : "",
+        e.reason ? `reason=${e.reason}` : "",
         e.closedSessions !== undefined ? `closedSessions=${e.closedSessions}` : "",
       ].filter(Boolean).join(" ");
       out(`${fmtTs(e.ts)}  [${e.client ?? "-"}]  ${kind}${extra ? "  " + extra : ""}`);

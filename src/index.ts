@@ -47,12 +47,24 @@ function parsePushPrefixes(raw: string | undefined): string[] {
   return list;
 }
 
+/** 解析布尔开关环境变量（仅 1/true/0/false 或未设置，防拼写错误静默失效） */
+function parseBoolFlag(name: string, raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === "") return false;
+  const v = raw.trim().toLowerCase();
+  if (v === "1" || v === "true") return true;
+  if (v === "0" || v === "false") return false;
+  console.error(`${name}: expected 1/true or 0/false, got "${raw.trim()}"`);
+  process.exit(1);
+}
+
 const bridge = createBridge({
   workspaceRoot: required("WORKSPACE_ROOT"),
   workspaceRoots: parseRoots(process.env.WORKSPACE_ROOTS),
   gitPushPrefixes: parsePushPrefixes(process.env.GIT_PUSH_PREFIXES),
   publicBaseUrl: required("PUBLIC_BASE_URL"),
   pathSecret: required("MCP_PATH_SECRET"),
+  adminTotpSecret: process.env.ADMIN_TOTP_SECRET?.trim() || undefined,
+  requireDeployerAuth: parseBoolFlag("REQUIRE_DEPLOYER_AUTH", process.env.REQUIRE_DEPLOYER_AUTH),
   dataDir: path.resolve(process.env.DATA_DIR ?? "./data"),
   host: process.env.HOST ?? "127.0.0.1",
   port: Number(process.env.PORT ?? 8787),

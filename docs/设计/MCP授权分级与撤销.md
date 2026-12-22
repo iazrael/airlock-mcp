@@ -1,5 +1,5 @@
 # MCP 授权分级与撤销
-> 状态：实施中 · 基准：f1134bf / 2026-12-22
+> 状态：已落地 · 基准：a1fe97a / 2026-12-22
 
 对应 [GitHub Issue #1](https://github.com/iazrael/airlock-mcp/issues/1)。
 
@@ -161,4 +161,4 @@ flowchart LR
 - Phase 1 已实现：`Grant` 生命周期、30 分钟临时 / 30 天闲置 / 90 天最长上限、`grant_types` 与 `scope` 交集校验、同意页默认不勾选「记住此连接」、会话绑定与 `admin.sock` 即时撤销、本机 CLI（`grants list/show/revoke`、`clients list`、`audit`）及 `audit.log` 增强。
 - `register()` 省略 `grant_types` 时已按 RFC 7591 默认为 `["authorization_code"]`；旧版已落盘的客户端记录在加载时保留兼容 `["authorization_code", "refresh_token"]`。
 - **Gemini 线上实测结果（2026-12-22）**：Gemini 注册时声明 `grant_types: ["authorization_code", "refresh_token"]`、`authMethod: "client_secret_post"`、`client_name: "Google"` 且省略 `scope`，随后在 `/oauth/authorize` 请求 `bridge:mcp offline_access`。已修复注册省略 `scope` 时的默认范围，实测完成首次授权（勾选记住此连接）、`initialize` / `tools/list` 调用及免重启 `grants revoke`（即时关闭 2 个活跃会话并写入完整审计链路）。
-- Phase 2 待后续单独设计部署入口身份校验后再接入。
+- **Phase 2 已落地（v1.5.0）**：引入 RFC 6238 TOTP（`ADMIN_TOTP_SECRET`，`npm run airlock -- totp-init`）、本机一次性批准码（`npm run airlock -- approve-code`，5 分钟有效单次消费）、持久化防爆破限流（10 分钟 5 次失败返回 429，本机高熵批准码不受自锁）与可选严格准入开关 `REQUIRE_DEPLOYER_AUTH=1`。未验证部署者身份时同意页禁止直接开启「记住此连接」。

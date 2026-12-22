@@ -21,6 +21,10 @@ export interface BridgeConfig {
   dataDir: string;
   /** 本机管理 Unix socket 路径（默认 <dataDir>/admin.sock） */
   adminSocketPath?: string;
+  /** 可选 Base32 TOTP 密钥（ADMIN_TOTP_SECRET） */
+  adminTotpSecret?: string;
+  /** 是否要求临时授权也验证部署者身份（REQUIRE_DEPLOYER_AUTH=1） */
+  requireDeployerAuth?: boolean;
   backupDir?: string;
   /** 任务临时目录根路径（默认 /tmp；测试可注入隔离目录） */
   jobTempRoot?: string;
@@ -133,6 +137,7 @@ export function createBridge(cfg: BridgeConfig) {
         client: ev.client.slice(0, 200),
         mode: ev.mode,
         ...(ev.approvedBy ? { approvedBy: ev.approvedBy } : {}),
+        verifiedBy: ev.verifiedBy,
         scope: ev.scope.slice(0, 200),
         maxExpiresAt: ev.maxExpiresAt,
       });
@@ -144,6 +149,13 @@ export function createBridge(cfg: BridgeConfig) {
         client: ev.client.slice(0, 200),
         idleExpiresAt: ev.idleExpiresAt,
       });
+    } else if (ev.event === "oauth.authz_denied") {
+      appendAudit({
+        event: ev.event,
+        clientId: ev.clientId.slice(0, 200),
+        client: ev.client.slice(0, 200),
+        reason: ev.reason,
+      });
     }
   };
 
@@ -151,6 +163,8 @@ export function createBridge(cfg: BridgeConfig) {
     baseUrl,
     pathSecret: cfg.pathSecret,
     storePath: path.join(cfg.dataDir, "oauth_store.json"),
+    adminTotpSecret: cfg.adminTotpSecret,
+    requireDeployerAuth: cfg.requireDeployerAuth,
     now,
     onAudit: writeOAuthAudit,
   });
@@ -375,6 +389,11 @@ export function createBridge(cfg: BridgeConfig) {
       }
       if (req.method === "GET" && p === "/clients") {
         return adminJson(res, 200, { clients: oauth.listClients() });
+      }
+      if (req.method === "POST" && p === "/admin/approve-code") {
+        const issued = oauth.issueApproveCode();
+        appendAudit({ event: "admin.approve_code_issued", actor: "local_admin", expiresAt: issued.expiresAt });
+        return adminJson(res, 200, issued);
       }
       if (req.method === "GET" && p === "/audit") {
         const rawLimit = Number(url.searchParams.get("limit") ?? "50");

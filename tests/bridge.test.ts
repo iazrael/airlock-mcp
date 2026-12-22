@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { OAuthServer } from "../src/auth/oauth21.js";
+import { computeTotp, decodeBase32, generateTotpSecret, verifyTotp } from "../src/auth/totp.js";
 import { StreamRedactor, redactText } from "../src/security/credentialPrivacy.js";
 import { resolveSafe } from "../src/security/pathGuard.js";
 import { createFile, editFiles, listDir, pruneBackups, readFiles, searchText } from "../src/tools/fsTools.js";
@@ -22,13 +23,14 @@ afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 // ---------- OAuth helpers ----------
 let now = Date.now();
+let oauthInst: OAuthServer;
 let oauthServer: http.Server;
 let origin: string;
 
 beforeAll(async () => {
-  const oauth = new OAuthServer({ baseUrl: BASE, pathSecret: S, storePath: path.join(tmp, "oauth.json"), now: () => now });
+  oauthInst = new OAuthServer({ baseUrl: BASE, pathSecret: S, storePath: path.join(tmp, "oauth.json"), now: () => now });
   oauthServer = http.createServer((req, res) => {
-    void oauth.handle(req, res, new URL(req.url!, "http://x")).then((ok) => {
+    void oauthInst.handle(req, res, new URL(req.url!, "http://x")).then((ok) => {
       if (!ok) res.writeHead(404).end();
     });
   });
@@ -58,7 +60,7 @@ async function register(
   return (await r.json()) as { client_id: string; client_secret?: string; grant_types: string[]; scope: string; client_name?: string };
 }
 
-async function getCode(clientId: string, verifier: string, opts: { scope?: string; remember?: boolean } = {}): Promise<string> {
+async function getCode(clientId: string, verifier: string, opts: { scope?: string; remember?: boolean; deployerCode?: string } = {}): Promise<string> {
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const q = new URLSearchParams({
     response_type: "code", client_id: clientId, redirect_uri: REDIRECT,
@@ -70,10 +72,17 @@ async function getCode(clientId: string, verifier: string, opts: { scope?: strin
   const cookie = g.headers.get("set-cookie")!.split(";")[0];
   const html = await g.text();
   const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+  const deployerCode = opts.deployerCode ?? (opts.remember ? oauthInst.issueApproveCode().code : undefined);
   const p = await fetch(origin + P + "/oauth/authorize", {
     method: "POST", redirect: "manual",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
-    body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve", ...(opts.remember ? { remember: "1" } : {}) }),
+    body: form({
+      request_id: field("request_id"),
+      csrf: field("csrf"),
+      decision: "approve",
+      ...(opts.remember ? { remember: "1" } : {}),
+      ...(deployerCode ? { deployer_code: deployerCode } : {}),
+    }),
   });
   expect(p.status).toBe(302);
   const loc = new URL(p.headers.get("location")!);
@@ -1292,7 +1301,7 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
   async function runOAuthFlow(
     baseOrigin: string,
     client: { client_id: string; client_secret?: string },
-    opts: { scope?: string; remember?: boolean; verifier?: string } = {},
+    opts: { scope?: string; remember?: boolean; verifier?: string; deployerCode?: string } = {},
   ) {
     const verifier = opts.verifier ?? "k".repeat(50);
     const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -1313,9 +1322,15 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       method: "POST",
       redirect: "manual",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
-      body: form({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve", ...(opts.remember ? { remember: "1" } : {}) }),
+      body: form({
+        request_id: field("request_id"),
+        csrf: field("csrf"),
+        decision: "approve",
+        ...(opts.remember ? { remember: "1" } : {}),
+        ...(opts.deployerCode !== undefined ? { deployer_code: opts.deployerCode } : {}),
+      }),
     });
-    expect(p.status).toBe(302);
+    if (p.status !== 302) return { status: p.status, html: await p.text() };
     const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
     const tokRes = await fetch(`${baseOrigin}${P}/oauth/token`, {
       method: "POST",
@@ -1374,12 +1389,12 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
     expect(omittedScopeUnapproved.token?.refresh_token).toBeUndefined();
     expect(omittedScopeUnapproved.token?.scope).toBe("bridge:mcp");
 
-    // 客户端支持 refresh_token 但未请求 offline_access，经同意页勾选 remember：可续期且资源 scope 不变
+    // 客户端支持 refresh_token 但未请求 offline_access，经同意页提供有效本机批准码并勾选 remember：可续期且资源 scope 不变
     const bridgeOnlyRefreshClient = await register("client_secret_post", {
       grant_types: ["authorization_code", "refresh_token"],
       scope: "bridge:mcp",
     });
-    const approved = await runOAuthFlow(origin, bridgeOnlyRefreshClient, { remember: true });
+    const approved = await runOAuthFlow(origin, bridgeOnlyRefreshClient, { remember: true, deployerCode: oauthInst.issueApproveCode().code });
     expect(approved.status).toBe(200);
     expect(approved.token?.refresh_token).toBeTruthy();
     expect(approved.token?.scope).toBe("bridge:mcp");
@@ -1416,7 +1431,7 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       expect(inst.o.verifyAccessToken(String(eph.token!.access_token))).toBeNull();
 
       // 2) 允许续期：闲置 30 天到期（重启不重置）
-      const idleGrant = await runOAuthFlow(inst.base, reg, { remember: true });
+      const idleGrant = await runOAuthFlow(inst.base, reg, { remember: true, deployerCode: inst.o.issueApproveCode().code });
       const idleRt = String(idleGrant.token!.refresh_token);
       clk += 20 * DAY;
       await inst.close();
@@ -1431,7 +1446,7 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       expect((await idleFail.json()).error).toBe("invalid_grant");
 
       // 3) 持续活跃续期：推进闲置期但不重置 90 天最长上限，且临近上限时截断 expires_in
-      const longGrant = await runOAuthFlow(inst.base, reg, { remember: true });
+      const longGrant = await runOAuthFlow(inst.base, reg, { remember: true, deployerCode: inst.o.issueApproveCode().code });
       let rt = String(longGrant.token!.refresh_token);
       for (let step = 0; step < 4; step++) {
         clk += 20 * DAY; // 20, 40, 60, 80 天
@@ -1528,7 +1543,7 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       expect((await legacyRefresh.json()).error).toBe("invalid_grant");
 
       // 重新同意无需重新注册
-      const reauth = await runOAuthFlow(base, { client_id: "legacy-client", client_secret: "legacy-secret" }, { remember: true });
+      const reauth = await runOAuthFlow(base, { client_id: "legacy-client", client_secret: "legacy-secret" }, { remember: true, deployerCode: o.issueApproveCode().code });
       expect(reauth.status).toBe(200);
       expect(reauth.token?.refresh_token).toBeTruthy();
 
@@ -1583,9 +1598,11 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
         }),
       })).json()) as { client_id: string; client_secret: string };
 
-      // 同一客户端建立两条独立授权 A 和 B
-      const flowA = await runOAuthFlow(o, reg, { remember: true, verifier: "a".repeat(50) });
-      const flowB = await runOAuthFlow(o, reg, { remember: true, verifier: "b".repeat(50) });
+      // 同一客户端建立两条独立授权 A 和 B（通过本机 CLI approve-code 验证部署者身份）
+      const codeA = (JSON.parse((await execCli(["approve-code", "--json"])).stdout) as { code: string }).code;
+      const codeB = (JSON.parse((await execCli(["approve-code", "--json"])).stdout) as { code: string }).code;
+      const flowA = await runOAuthFlow(o, reg, { remember: true, verifier: "a".repeat(50), deployerCode: codeA });
+      const flowB = await runOAuthFlow(o, reg, { remember: true, verifier: "b".repeat(50), deployerCode: codeB });
       const tokA = flowA.token as { access_token: string; refresh_token: string };
       const tokB = flowB.token as { access_token: string; refresh_token: string };
 
@@ -1711,4 +1728,242 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       await bridge.close();
     }
   }, 20000);
+});
+
+describe("9. Deployer verification (TOTP, local approve-code & rate limiting)", () => {
+  async function authorize(
+    baseOrigin: string,
+    client: { client_id: string; client_secret?: string },
+    opts: { remember?: boolean; deployerCode?: string } = {},
+  ) {
+    const verifier = "t".repeat(50);
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+    const g = await fetch(`${baseOrigin}${P}/oauth/authorize?${q}`);
+    const html = await g.text();
+    const cookie = g.headers.get("set-cookie")!.split(";")[0];
+    const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+    const p = await fetch(`${baseOrigin}${P}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+      body: form({
+        request_id: field("request_id"),
+        csrf: field("csrf"),
+        decision: "approve",
+        ...(opts.remember ? { remember: "1" } : {}),
+        ...(opts.deployerCode !== undefined ? { deployer_code: opts.deployerCode } : {}),
+      }),
+    });
+    if (p.status !== 302) return { status: p.status, html: await p.text() };
+    const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
+    const tokRes = await fetch(`${baseOrigin}${P}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: client.client_id,
+        ...(client.client_secret ? { client_secret: client.client_secret } : {}),
+      }),
+    });
+    return { status: tokRes.status, token: (await tokRes.json()) as Record<string, unknown> };
+  }
+
+  it("verifies RFC 6238 TOTP with ±1 step tolerance, anti-replay, and Base32 validation", async () => {
+    const secret = generateTotpSecret();
+    const bytes = decodeBase32(secret);
+    const t = Date.parse("2026-08-01T12:00:00.000Z");
+    const step = Math.floor(t / 1000 / 30);
+    const cur = computeTotp(bytes, step);
+    const prev = computeTotp(bytes, step - 1);
+    const far = computeTotp(bytes, step - 2);
+
+    const ok = verifyTotp(bytes, cur, t);
+    expect(ok).toEqual({ ok: true, step });
+    // 同一步长防重放
+    expect(verifyTotp(bytes, cur, t, ok.step).ok).toBe(false);
+    // 允许 ±1 步长容错，但拒绝 ±2
+    expect(verifyTotp(bytes, prev, t).ok).toBe(true);
+    expect(verifyTotp(bytes, far, t).ok).toBe(false);
+    // 非法 Base32 拒启
+    expect(() => decodeBase32("NOT_VALID_BASE32!!")).toThrow(/Invalid Base32/);
+    expect(() => decodeBase32("AAAA")).toThrow(/at least 16 bytes/);
+
+    // CLI totp-init 输出有效密钥与 otpauth URI
+    const out: string[] = [];
+    const code = await runCli(["totp-init", "--label", "TestAirlock", "--json"], { stdout: (s) => out.push(s) });
+    expect(code).toBe(0);
+    const parsed = JSON.parse(out.join("\n")) as { secret: string; uri: string; envLine: string };
+    expect(decodeBase32(parsed.secret).length).toBeGreaterThanOrEqual(16);
+    expect(parsed.uri).toContain("otpauth://totp/");
+    expect(parsed.envLine).toBe(`ADMIN_TOTP_SECRET=${parsed.secret}`);
+  });
+
+  it("blocks unverified remember=1, enforces single-use/expiring local approve-code", async () => {
+    let clk = Date.parse("2026-08-02T00:00:00.000Z");
+    const dataDir = path.join(tmp, "e2e-deployer-local");
+    const sockPath = path.join(os.tmpdir(), `al-dl-${process.pid}-${Date.now()}.sock`);
+    const bridge = createBridge({
+      workspaceRoot: ws,
+      publicBaseUrl: BASE,
+      pathSecret: S,
+      dataDir,
+      adminSocketPath: sockPath,
+      backupDir: ctx.backupDir,
+      jobTempRoot: path.join(tmp, "e2e-dl-jobs"),
+      jobHomeRoot: path.join(tmp, "e2e-dl-homes"),
+      now: () => clk,
+      port: 0,
+    });
+    await bridge.listen();
+    const o = `http://127.0.0.1:${(bridge.server.address() as { port: number }).port}`;
+    try {
+      const reg = (await (await fetch(o + P + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", grant_types: ["authorization_code", "refresh_token"] }),
+      })).json()) as { client_id: string; client_secret: string };
+
+      // 未验证部署者身份时，仅临时使用（不勾选 remember）允许通过
+      const eph = await authorize(o, reg, { remember: false });
+      expect(eph.status).toBe(200);
+      expect(eph.token?.refresh_token).toBeUndefined();
+
+      // 未填批准码却勾选 remember=1 必须被拒绝
+      const denied = await authorize(o, reg, { remember: true });
+      expect(denied.status).toBe(400);
+      expect(denied.html).toContain("Deployer verification required");
+
+      // 通过本机 CLI 签发一次性批准码，验证通过并记录 offlineApprovedBy=local_admin
+      const out1: string[] = [];
+      expect(await runCli(["approve-code", "--json"], { socketPath: sockPath, stdout: (s) => out1.push(s) })).toBe(0);
+      const approveCode = (JSON.parse(out1.join("\n")) as { code: string }).code;
+
+      const ok = await authorize(o, reg, { remember: true, deployerCode: approveCode });
+      expect(ok.status).toBe(200);
+      expect(ok.token?.refresh_token).toBeTruthy();
+      const grantId = bridge.oauth.verifyAccessToken(String(ok.token!.access_token))!.grantId!;
+      expect(bridge.oauth.getGrant(grantId)?.offlineApprovedBy).toBe("local_admin");
+
+      // 同一批准码不可重复使用（单次消费）
+      const replay = await authorize(o, reg, { remember: true, deployerCode: approveCode });
+      expect(replay.status).toBe(400);
+      expect(replay.html).toContain("Invalid or expired verification code");
+
+      // 过期批准码（超过 5 分钟）必须失败
+      const expiredCode = bridge.oauth.issueApproveCode().code;
+      clk += 5 * 60 * 1000 + 1;
+      const expRes = await authorize(o, reg, { remember: true, deployerCode: expiredCode });
+      expect(expRes.status).toBe(400);
+
+      // 审计日志不含批准码明文，且记录了失败与成功验证方式
+      await new Promise<void>((r) => setTimeout(r, 50));
+      const auditRaw = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8");
+      expect(auditRaw).not.toContain(approveCode);
+      expect(auditRaw).not.toContain(approveCode.replace("-", ""));
+      const entries = auditRaw.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(entries.some((e) => e.event === "oauth.authz_denied" && e.reason === "deployer_auth_required")).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.grant_created" && e.verifiedBy === "local_approve_code")).toBe(true);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("enforces strict mode + TOTP anti-replay across restarts + rate limiting without leaking secrets", async () => {
+    let clk = Date.parse("2026-08-03T10:00:00.000Z");
+    const totpSecret = generateTotpSecret();
+    const totpBytes = decodeBase32(totpSecret);
+    const dataDir = path.join(tmp, "e2e-deployer-totp");
+    const sockPath = path.join(os.tmpdir(), `al-dt-${process.pid}-${Date.now()}.sock`);
+    const startBridge = async () => {
+      const b = createBridge({
+        workspaceRoot: ws,
+        publicBaseUrl: BASE,
+        pathSecret: S,
+        dataDir,
+        adminSocketPath: sockPath,
+        adminTotpSecret: totpSecret,
+        requireDeployerAuth: true,
+        backupDir: ctx.backupDir,
+        jobTempRoot: path.join(tmp, "e2e-dt-jobs"),
+        jobHomeRoot: path.join(tmp, "e2e-dt-homes"),
+        now: () => clk,
+        port: 0,
+      });
+      await b.listen();
+      const base = `http://127.0.0.1:${(b.server.address() as { port: number }).port}`;
+      return { b, base };
+    };
+
+    let inst = await startBridge();
+    try {
+      const reg = (await (await fetch(inst.base + P + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", grant_types: ["authorization_code", "refresh_token"] }),
+      })).json()) as { client_id: string; client_secret: string };
+
+      // 严格模式下，不填验证码连临时连接也会被拒
+      const strictDenied = await authorize(inst.base, reg, { remember: false });
+      expect(strictDenied.status).toBe(400);
+
+      // 有效 6 位 TOTP 批准记住此连接
+      const step = Math.floor(clk / 1000 / 30);
+      const totpCode = computeTotp(totpBytes, step);
+      const ok = await authorize(inst.base, reg, { remember: true, deployerCode: totpCode });
+      expect(ok.status).toBe(200);
+      expect(ok.token?.refresh_token).toBeTruthy();
+      const grantId = inst.b.oauth.verifyAccessToken(String(ok.token!.access_token))!.grantId!;
+      expect(inst.b.oauth.getGrant(grantId)?.offlineApprovedBy).toBe("verified_consent_page");
+
+      // 重启服务后，同一 30 秒步长的 TOTP 重放仍被拒绝
+      await inst.b.close();
+      inst = await startBridge();
+      const totpReplay = await authorize(inst.base, reg, { remember: true, deployerCode: totpCode });
+      expect(totpReplay.status).toBe(400);
+
+      // 连续失败 5 次后触发 429 限流（上面 totpReplay 已算 1 次，再错 4 次）
+      for (let i = 0; i < 4; i++) {
+        const bad = await authorize(inst.base, reg, { remember: false, deployerCode: "000000" });
+        expect(bad.status).toBe(400);
+      }
+      const limited = await authorize(inst.base, reg, { remember: false, deployerCode: "000000" });
+      expect(limited.status).toBe(429);
+
+      // 重启后限流窗口依然生效，但本机高熵 approve-code 不被 TOTP 限流自锁
+      await inst.b.close();
+      inst = await startBridge();
+      const stillLimited = await authorize(inst.base, reg, { remember: false, deployerCode: "000000" });
+      expect(stillLimited.status).toBe(429);
+      const emergencyCode = inst.b.oauth.issueApproveCode().code;
+      const emergencyOk = await authorize(inst.base, reg, { remember: false, deployerCode: emergencyCode });
+      expect(emergencyOk.status).toBe(200);
+
+      // 推进 10 分钟后新步长 TOTP 验证通过
+      clk += 10 * 60 * 1000 + 1000;
+      const nextCode = computeTotp(totpBytes, Math.floor(clk / 1000 / 30));
+      const recovered = await authorize(inst.base, reg, { remember: false, deployerCode: nextCode });
+      expect(recovered.status).toBe(200);
+
+      // 审计日志不泄露 TOTP 密钥或验证码明文
+      await new Promise<void>((r) => setTimeout(r, 50));
+      const auditRaw = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8");
+      expect(auditRaw).not.toContain(totpSecret);
+      expect(auditRaw).not.toContain(totpCode);
+      expect(auditRaw).not.toContain(nextCode);
+      const entries = auditRaw.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(entries.some((e) => e.event === "oauth.authz_denied" && e.reason === "rate_limited")).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.grant_created" && e.verifiedBy === "totp")).toBe(true);
+    } finally {
+      await inst.b.close();
+    }
+  });
 });

@@ -2,20 +2,27 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { decodeBase32, verifyTotp } from "./totp.js";
 
 export const ACCESS_TTL_S = 1800;
 export const GRANT_IDLE_TTL_MS = 30 * 24 * 3600 * 1000;
 export const GRANT_MAX_TTL_MS = 90 * 24 * 3600 * 1000;
+export const APPROVE_CODE_TTL_MS = 5 * 60 * 1000;
 const GRANT_RETENTION_MS = 90 * 24 * 3600 * 1000;
 const CODE_TTL_MS = 300_000;
 const GRACE_MS = 120_000;
+const AUTHZ_RATE_WINDOW_MS = 10 * 60 * 1000;
+const AUTHZ_RATE_MAX_FAILS = 5;
+const MAX_PENDING_APPROVE_CODES = 10;
+const APPROVE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const SUPPORTED_GRANT_TYPES = ["authorization_code", "refresh_token"] as const;
 const SUPPORTED_SCOPES = ["bridge:mcp", "offline_access"] as const;
 const DEFAULT_SCOPE = "bridge:mcp";
 
 export type GrantType = (typeof SUPPORTED_GRANT_TYPES)[number];
-export type OfflineApprovalSource = "consent_page" | "local_admin";
+export type OfflineApprovalSource = "verified_consent_page" | "local_admin" | "consent_page";
+export type DeployerVerificationMethod = "totp" | "local_approve_code" | "none";
 export type GrantStatus = "active" | "revoked" | "expired";
 
 export interface Client {
@@ -125,6 +132,8 @@ interface Store {
   authCodes: Record<string, AuthCode>;
   accessTokens: Record<string, AccessToken>;
   refreshTokens: Record<string, RefreshToken>;
+  lastTotpStep?: number;
+  failedAuthzAttempts?: number[];
 }
 
 export type OAuthAuditEvent =
@@ -136,15 +145,21 @@ export type OAuthAuditEvent =
       client: string;
       mode: "ephemeral" | "offline";
       approvedBy?: OfflineApprovalSource;
+      verifiedBy: DeployerVerificationMethod;
       scope: string;
       maxExpiresAt: string;
     }
-  | { event: "oauth.token_refreshed"; grantId: string; clientId: string; client: string; idleExpiresAt: string };
+  | { event: "oauth.token_refreshed"; grantId: string; clientId: string; client: string; idleExpiresAt: string }
+  | { event: "oauth.authz_denied"; clientId: string; client: string; reason: "invalid_code" | "rate_limited" | "deployer_auth_required" };
 
 export interface OAuthOptions {
   baseUrl: string; // e.g. https://bridge.example.com
   pathSecret: string; // random path segment; every endpoint lives under /<pathSecret>/
   storePath: string;
+  /** 可选 Base32 TOTP 密钥（ADMIN_TOTP_SECRET），配置后支持在同意页用 6 位动态码验证部署者身份 */
+  adminTotpSecret?: string;
+  /** 严格准入开关（REQUIRE_DEPLOYER_AUTH=1）：开启后临时授权也必须通过部署者身份验证 */
+  requireDeployerAuth?: boolean;
   now?: () => number;
   onAudit?: (ev: OAuthAuditEvent) => void;
 }
@@ -169,9 +184,12 @@ export class OAuthServer {
   readonly metadataUrl: string;
   private readonly root: string; // issuer: <baseUrl>/<pathSecret>
   private readonly prefix: string; // /<pathSecret>
+  private readonly totpSecretBytes?: Buffer;
+  private readonly requireDeployerAuth: boolean;
   private store: Store;
   private now: () => number;
   private onAudit?: (ev: OAuthAuditEvent) => void;
+  private approveCodes: Array<{ hash: string; expiresAt: number }> = [];
 
   constructor(private opts: OAuthOptions) {
     this.prefix = `/${opts.pathSecret}`;
@@ -179,16 +197,60 @@ export class OAuthServer {
     this.resource = `${this.root}/mcp`;
     // RFC 9728 path-insertion form; the bare root well-known is deliberately not served (it would leak the secret)
     this.metadataUrl = `${opts.baseUrl}/.well-known/oauth-protected-resource${this.prefix}/mcp`;
+    this.totpSecretBytes = opts.adminTotpSecret?.trim() ? decodeBase32(opts.adminTotpSecret) : undefined;
+    this.requireDeployerAuth = Boolean(opts.requireDeployerAuth);
     this.now = opts.now ?? Date.now;
     this.onAudit = opts.onAudit;
     this.store = this.load();
   }
 
+  /** 签发仅供本机管理员使用的一次性批准码（5 分钟有效、单次消费） */
+  issueApproveCode(): { code: string; expiresAt: string; ttlSeconds: number } {
+    const t = this.now();
+    this.approveCodes = this.approveCodes.filter((c) => c.expiresAt > t);
+    const bytes = randomBytes(10);
+    let raw = "";
+    for (let i = 0; i < 10; i++) raw += APPROVE_CODE_ALPHABET[bytes[i] & 31];
+    const formatted = `${raw.slice(0, 5)}-${raw.slice(5)}`;
+    const expiresAt = t + APPROVE_CODE_TTL_MS;
+    this.approveCodes.push({ hash: sha256b64u(raw), expiresAt });
+    if (this.approveCodes.length > MAX_PENDING_APPROVE_CODES) {
+      this.approveCodes.splice(0, this.approveCodes.length - MAX_PENDING_APPROVE_CODES);
+    }
+    return { code: formatted, expiresAt: new Date(expiresAt).toISOString(), ttlSeconds: Math.floor(APPROVE_CODE_TTL_MS / 1000) };
+  }
+
+  private consumeApproveCode(input: string, t: number): boolean {
+    const normalized = input.replace(/[\s-]+/g, "").toUpperCase();
+    if (!/^[A-Z2-9]{10}$/.test(normalized)) return false;
+    this.approveCodes = this.approveCodes.filter((c) => c.expiresAt > t);
+    const candidateHash = sha256b64u(normalized);
+    let matchedIdx = -1;
+    for (let i = 0; i < this.approveCodes.length; i++) {
+      if (safeEq(this.approveCodes[i].hash, candidateHash)) matchedIdx = i;
+    }
+    if (matchedIdx === -1) return false;
+    this.approveCodes.splice(matchedIdx, 1);
+    return true;
+  }
+
+  private isAuthzRateLimited(t: number): boolean {
+    const recent = (this.store.failedAuthzAttempts ?? []).filter((ts) => t - ts < AUTHZ_RATE_WINDOW_MS);
+    this.store.failedAuthzAttempts = recent;
+    return recent.length >= AUTHZ_RATE_MAX_FAILS;
+  }
+
+  private recordAuthzFailure(t: number): void {
+    const recent = (this.store.failedAuthzAttempts ?? []).filter((ts) => t - ts < AUTHZ_RATE_WINDOW_MS);
+    recent.push(t);
+    this.store.failedAuthzAttempts = recent;
+  }
+
   private load(): Store {
-    const empty: Store = { clients: {}, grants: {}, authorizationRequests: {}, authCodes: {}, accessTokens: {}, refreshTokens: {} };
+    const empty: Store = { clients: {}, grants: {}, authorizationRequests: {}, authCodes: {}, accessTokens: {}, refreshTokens: {}, failedAuthzAttempts: [] };
     try {
       const parsed = JSON.parse(fs.readFileSync(this.opts.storePath, "utf8")) as Partial<Store>;
-      const store: Store = { ...empty, ...parsed, grants: parsed.grants ?? {} };
+      const store: Store = { ...empty, ...parsed, grants: parsed.grants ?? {}, failedAuthzAttempts: parsed.failedAuthzAttempts ?? [] };
       // 兼容旧版客户端注册记录：缺失 grantTypes 时保留续期能力声明，不强制重新注册
       for (const client of Object.values(store.clients)) {
         if (!Array.isArray(client.grantTypes) || client.grantTypes.length === 0) {
@@ -221,6 +283,7 @@ export class OAuthServer {
       const endAt = g.revokedAt ?? Math.min(g.idleExpiresAt, g.maxExpiresAt);
       if (endAt + GRANT_RETENTION_MS < t) delete this.store.grants[k];
     }
+    this.store.failedAuthzAttempts = (this.store.failedAuthzAttempts ?? []).filter((ts) => t - ts < AUTHZ_RATE_WINDOW_MS);
     fs.mkdirSync(path.dirname(this.opts.storePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.opts.storePath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.store), { mode: 0o600 });
@@ -486,24 +549,37 @@ export class OAuthServer {
     this.save();
 
     const canOffline = client.grantTypes.includes("refresh_token");
+    const hasTotp = Boolean(this.totpSecretBytes);
     const maxDate = fmtDate(t + GRANT_MAX_TTL_MS);
     const clientDisplay = client.clientName
       ? `${esc(client.clientName)} (self-reported, id: <code>${esc(client.clientId.slice(0, 8))}</code>)`
       : `<code>${esc(client.clientId.slice(0, 8))}</code>`;
+    const authHint = this.requireDeployerAuth
+      ? hasTotp
+        ? "已开启严格部署者准入：批准授权必须输入 6 位 TOTP 验证码或本机一次性批准码。"
+        : "已开启严格部署者准入：批准授权必须输入本机 CLI 签发的一次性批准码（<code>npm run airlock -- approve-code</code>）。"
+      : hasTotp
+        ? "默认仅本次使用（30 分钟）；勾选「记住此连接」需输入 6 位 TOTP 验证码或本机一次性批准码。"
+        : "默认仅本次使用（30 分钟）；尚未配置 TOTP，勾选「记住此连接」必须输入本机 CLI 签发的一次性批准码（<code>npm run airlock -- approve-code</code>）。";
+    const codePlaceholder = hasTotp ? "6 位 TOTP 或本机一次性批准码" : "本机一次性批准码（XXXXX-XXXXX）";
     const offlineOption = canOffline
-      ? `<p><label><input type="checkbox" name="remember" value="1"> 记住此连接（允许后台续期；连续闲置 30 天或最迟 <code>${esc(maxDate)}</code> 需重新授权）</label></p>`
+      ? `<p><label><input type="checkbox" name="remember" value="1"> 记住此连接（允许后台续期；连续闲置 30 天或最迟 <code>${esc(maxDate)}</code> 需重新授权；需部署者验证）</label></p>`
       : `<p>此客户端未声明支持 <code>refresh_token</code>，仅支持临时使用（30 分钟）。</p>`;
+    const deployerInput = (canOffline || this.requireDeployerAuth)
+      ? `<p><label>部署者验证码：<input type="text" name="deployer_code" autocomplete="one-time-code" placeholder="${esc(codePlaceholder)}"${this.requireDeployerAuth ? " required" : ""}></label></p>`
+      : "";
 
     const page = `<!doctype html><meta charset="utf-8"><title>Authorize Airlock</title>
 <h1>Authorize MCP client</h1>
 <p>Client: ${clientDisplay}</p>
-<p>Resource: <code>${esc(resource)}</code></p>
+<p>Resource: <code>${esc(this.redactResource(resource))}</code></p>
 <p>Permissions: <code>${esc(resourceScope)}</code></p>
 <p>Redirect URI: <code>${esc(redirectUri)}</code></p>
-<p>默认仅本次使用：访问令牌有效 30 分钟，到期需重新授权。</p>
+<p>${authHint}</p>
 <form method="post" action="${esc(this.prefix)}/oauth/authorize">
 <input type="hidden" name="request_id" value="${esc(id)}"><input type="hidden" name="csrf" value="${esc(csrf)}">
 ${offlineOption}
+${deployerInput}
 <button name="decision" value="approve">Approve</button> <button name="decision" value="deny">Deny</button></form>`;
     return this.html(res, 200, page, {
       "Set-Cookie": `bridge_authz=${browserToken}; HttpOnly; Secure; SameSite=Strict; Path=${this.prefix}/oauth/authorize; Max-Age=300`,
@@ -514,18 +590,73 @@ ${offlineOption}
     const form = await readBody(req);
     const ar = this.store.authorizationRequests[String(form.request_id ?? "")];
     const cookie = /(?:^|;\s*)bridge_authz=([^;]+)/.exec(req.headers.cookie ?? "")?.[1] ?? "";
-    if (!ar || ar.expiresAt < this.now() || !safeEq(ar.csrf, String(form.csrf ?? "")) || !safeEq(ar.browserToken, cookie)) {
+    const t = this.now();
+    if (!ar || ar.expiresAt < t || !safeEq(ar.csrf, String(form.csrf ?? "")) || !safeEq(ar.browserToken, cookie)) {
       return this.html(res, 400, "<h1>Request expired or invalid</h1>");
     }
     delete this.store.authorizationRequests[String(form.request_id)];
+    const clearCookie = { "Set-Cookie": `bridge_authz=; HttpOnly; Secure; SameSite=Strict; Path=${this.prefix}/oauth/authorize; Max-Age=0` };
     const redirect = new URL(ar.redirectUri);
     if (form.decision !== "approve") {
       redirect.searchParams.set("error", "access_denied");
     } else {
-      const t = this.now();
       const client = this.store.clients[ar.clientId];
       const canOffline = Boolean(client?.grantTypes.includes("refresh_token"));
-      const offlineAllowed = canOffline && form.remember === "1";
+      const wantOffline = canOffline && form.remember === "1";
+      const rawCode = typeof form.deployer_code === "string" ? form.deployer_code.trim() : "";
+      const needVerification = this.requireDeployerAuth || wantOffline;
+
+      let verifiedBy: DeployerVerificationMethod = "none";
+      if (needVerification || rawCode !== "") {
+        if (!rawCode) {
+          this.save();
+          this.onAudit?.({
+            event: "oauth.authz_denied",
+            clientId: ar.clientId,
+            client: this.clientLabel(ar.clientId),
+            reason: "deployer_auth_required",
+          });
+          return this.html(res, 400, "<h1>Deployer verification required</h1><p>A valid TOTP or local approve code is required.</p>", clearCookie);
+        }
+        // 高熵本机一次性批准码不受 TOTP 爆破限流锁死，确保本机管理员始终可紧急授权
+        if (this.consumeApproveCode(rawCode, t)) {
+          verifiedBy = "local_approve_code";
+        } else {
+          if (this.isAuthzRateLimited(t)) {
+            this.save();
+            this.onAudit?.({
+              event: "oauth.authz_denied",
+              clientId: ar.clientId,
+              client: this.clientLabel(ar.clientId),
+              reason: "rate_limited",
+            });
+            return this.html(res, 429, "<h1>Too many failed verification attempts</h1><p>Please wait 10 minutes before retrying.</p>", clearCookie);
+          }
+          const totpResult = this.totpSecretBytes ? verifyTotp(this.totpSecretBytes, rawCode, t, this.store.lastTotpStep) : { ok: false };
+          if (totpResult.ok && totpResult.step !== undefined) {
+            this.store.lastTotpStep = totpResult.step;
+            verifiedBy = "totp";
+          } else {
+            this.recordAuthzFailure(t);
+            this.save();
+            this.onAudit?.({
+              event: "oauth.authz_denied",
+              clientId: ar.clientId,
+              client: this.clientLabel(ar.clientId),
+              reason: "invalid_code",
+            });
+            return this.html(res, 400, "<h1>Invalid or expired verification code</h1>", clearCookie);
+          }
+        }
+        this.store.failedAuthzAttempts = [];
+      }
+
+      const offlineAllowed = wantOffline && verifiedBy !== "none";
+      const offlineApprovedBy: OfflineApprovalSource | undefined = offlineAllowed
+        ? verifiedBy === "totp"
+          ? "verified_consent_page"
+          : "local_admin"
+        : undefined;
       const grantId = `grt_${b64u()}`;
       const grant: Grant = {
         grantId,
@@ -534,7 +665,7 @@ ${offlineOption}
         resource: ar.resource,
         scope: ar.resourceScope,
         offlineAllowed,
-        ...(offlineAllowed ? { offlineApprovedBy: "consent_page" as const } : {}),
+        ...(offlineApprovedBy ? { offlineApprovedBy } : {}),
         createdAt: t,
         lastUsedAt: t,
         idleExpiresAt: t + (offlineAllowed ? GRANT_IDLE_TTL_MS : ACCESS_TTL_S * 1000),
@@ -559,7 +690,8 @@ ${offlineOption}
         clientId: grant.clientId,
         client: this.clientLabel(grant.clientId),
         mode: offlineAllowed ? "offline" : "ephemeral",
-        ...(grant.offlineApprovedBy ? { approvedBy: grant.offlineApprovedBy } : {}),
+        ...(offlineApprovedBy ? { approvedBy: offlineApprovedBy } : {}),
+        verifiedBy,
         scope: grant.scope,
         maxExpiresAt: new Date(grant.maxExpiresAt).toISOString(),
       });
@@ -569,7 +701,7 @@ ${offlineOption}
     res.writeHead(302, {
       Location: redirect.toString(),
       "Cache-Control": "no-store",
-      "Set-Cookie": `bridge_authz=; Max-Age=0; Path=${this.prefix}/oauth/authorize`,
+      ...clearCookie,
     });
     res.end();
     return true;
