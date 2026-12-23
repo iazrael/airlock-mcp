@@ -18,6 +18,8 @@ const MAX_LOG_BYTES = 32 * 1024 * 1024;
 const MAX_TAIL_READ_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_S = 5400;
 export const DEFAULT_JOB_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_JOB_HOME_TTL_MS = 60 * 60 * 1000;
+export const DEFAULT_JOB_HOME_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const JOB_TEMP_DIR_NAME = /^mcp-job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BLOCKED_BINARIES = new Set([
   "ssh", "scp", "sftp", "sudo", "su", "doas", "networksetup", "scutil",
@@ -38,6 +40,17 @@ const JOB_ENV_KEYS = new Set(["NODE_ENV", "TZ", "CI", "NO_COLOR", "FORCE_COLOR"]
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
+
+export interface JobPruneOptions {
+  homeTtlMs?: number;
+  homeMaxBytes?: number;
+}
+
+export interface JobPruneResult {
+  prunedJobs: number;
+  prunedTempDirs: number;
+  prunedHomeDirs: number;
+}
 
 interface StartJobInput {
   command: string;
@@ -71,6 +84,7 @@ interface Job {
   logCapReached: boolean;
   stopRequested: boolean;
   timedOut: boolean;
+  reapPromise?: Promise<void>;
   done: Promise<void>;
 }
 
@@ -409,7 +423,17 @@ export class JobManager {
       job.signal = signal;
       job.endedAt = Date.now();
       job.status = job.stopRequested ? "stopped" : job.timedOut ? "timed_out" : code === 0 && !capture?.overflow ? "completed" : "failed";
-      resolveDone();
+      const finalize = () => {
+        if (!this.groupAlive(job)) this.removeHomeDir(job);
+        resolveDone();
+      };
+      if (this.groupAlive(job)) {
+        void this.killGroup(job)
+          .catch((e) => console.error("job group cleanup failed:", job.id, e))
+          .finally(finalize);
+      } else {
+        finalize();
+      }
     };
     finishRef = finish;
     // Prefer `close` so stdout/stderr pipes finish flushing before wait_seconds resolves;
@@ -456,7 +480,7 @@ export class JobManager {
     const job = this.get(input.job_id);
     const wait = Math.min(Math.max(input.wait_seconds ?? 0, 0), MAX_WAIT_SECONDS);
     const tail = Math.min(Math.max(input.tail_lines ?? 120, 1), 500);
-    if (job.status === "running" && wait > 0) {
+    if ((job.status === "running" || job.reapPromise) && wait > 0) {
       let t: NodeJS.Timeout;
       await Promise.race([job.done, new Promise<void>((r) => (t = setTimeout(r, wait * 1000)))]);
       clearTimeout(t!);
@@ -670,11 +694,77 @@ export class JobManager {
     }
   }
 
-  private async killGroup(job: Job): Promise<void> {
-    this.signalGroup(job, "SIGTERM");
-    const deadline = Date.now() + 2000;
-    while (Date.now() < deadline && this.groupAlive(job)) await new Promise((r) => setTimeout(r, 50));
-    if (this.groupAlive(job)) this.signalGroup(job, "SIGKILL");
+  private removeHomeDir(job: Job): void {
+    if (!job.homeDir) return;
+    try {
+      fs.rmSync(job.homeDir, { recursive: true, force: true });
+      job.homeDir = null;
+    } catch (e) {
+      console.error("job home dir cleanup failed:", job.homeDir, e);
+    }
+  }
+
+  private dirSizeBytes(rootDir: string): number {
+    let total = 0;
+    const stack = [rootDir];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      try {
+        const curStat = fs.lstatSync(cur);
+        if (curStat.isSymbolicLink() || !curStat.isDirectory()) continue;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.error("job home dir stat failed:", cur, e);
+        }
+        continue;
+      }
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(cur, { withFileTypes: true });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.error("job home dir size scan failed:", cur, e);
+        }
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+          continue;
+        }
+        try {
+          const st = fs.lstatSync(full);
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) stack.push(full);
+          else total += st.size;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+            console.error("job home file stat failed:", full, e);
+          }
+        }
+      }
+    }
+    return total;
+  }
+
+  private killGroup(job: Job): Promise<void> {
+    if (job.reapPromise) return job.reapPromise;
+    const p = (async () => {
+      this.signalGroup(job, "SIGTERM");
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && this.groupAlive(job)) await new Promise((r) => setTimeout(r, 50));
+      if (this.groupAlive(job)) {
+        this.signalGroup(job, "SIGKILL");
+        const killDeadline = Date.now() + 500;
+        while (Date.now() < killDeadline && this.groupAlive(job)) await new Promise((r) => setTimeout(r, 25));
+      }
+    })().finally(() => {
+      if (job.reapPromise === p) job.reapPromise = undefined;
+    });
+    job.reapPromise = p;
+    return p;
   }
 
   async stop(input: { job_id: string }) {
@@ -683,64 +773,156 @@ export class JobManager {
       job.stopRequested = true;
       await this.killGroup(job);
       await Promise.race([job.done, new Promise((r) => setTimeout(r, 1000))]);
-    } else if (this.groupAlive(job)) {
+    } else if (job.reapPromise || this.groupAlive(job)) {
       await this.killGroup(job); // leftover grandchildren of a finished job
+      await Promise.race([job.done, new Promise((r) => setTimeout(r, 1000))]);
+    }
+    if (job.status !== "running" && !this.groupAlive(job)) {
+      this.removeHomeDir(job);
     }
     return { job_id: job.id, status: job.status };
   }
 
-  /** Remove finished job records and orphan job directories older than ttlMs. */
-  prune(ttlMs: number = DEFAULT_JOB_TTL_MS, now: number = Date.now()): { prunedJobs: number; prunedTempDirs: number } {
+  /**
+   * Remove finished job records and expired temp dirs older than ttlMs, and enforce a
+   * shorter TTL + total-size cap on job-homes (skipping active jobs and symlinks).
+   */
+  prune(
+    ttlMs: number = DEFAULT_JOB_TTL_MS,
+    now: number = Date.now(),
+    options: JobPruneOptions = {},
+  ): JobPruneResult {
+    const homeTtlMs = options.homeTtlMs ?? Math.min(ttlMs, DEFAULT_JOB_HOME_TTL_MS);
+    const homeMaxBytes = options.homeMaxBytes ?? DEFAULT_JOB_HOME_MAX_BYTES;
     let prunedJobs = 0;
     let prunedTempDirs = 0;
+    let prunedHomeDirs = 0;
 
     for (const [id, job] of this.jobs) {
       if (job.status === "running" || job.endedAt === null) continue;
-      if (now - job.endedAt <= ttlMs) continue;
       if (this.groupAlive(job)) continue;
-      for (const dir of [job.tempDir, job.homeDir]) {
-        if (!dir) continue;
-        try {
-          fs.rmSync(dir, { recursive: true, force: true });
-        } catch (e) {
-          console.error("job dir prune failed:", dir, e);
-        }
+      if (job.homeDir) {
+        this.removeHomeDir(job);
+        if (!job.homeDir) prunedHomeDirs++;
+      }
+      if (now - job.endedAt <= ttlMs) continue;
+      try {
+        fs.rmSync(job.tempDir, { recursive: true, force: true });
+      } catch (e) {
+        console.error("job dir prune failed:", job.tempDir, e);
       }
       this.jobs.delete(id);
       prunedJobs++;
     }
 
-    const activeDirs = new Set([...this.jobs.values()].flatMap((j) => [j.tempDir, j.homeDir]));
-    for (const root of new Set([this.tempRoot, this.homeRoot])) {
-      let entries: string[];
+    const activeTempDirs = new Set([...this.jobs.values()].map((j) => j.tempDir));
+    const activeHomeDirs = new Set(
+      [...this.jobs.values()]
+        .filter((j) => j.homeDir && (j.status === "running" || this.groupAlive(j)))
+        .map((j) => j.homeDir!),
+    );
+
+    let tempEntries: string[] = [];
+    try {
+      tempEntries = fs.readdirSync(this.tempRoot);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.error("job dir scan failed:", this.tempRoot, e);
+      }
+    }
+    for (const name of tempEntries) {
+      if (!JOB_TEMP_DIR_NAME.test(name)) continue;
+      const full = path.join(this.tempRoot, name);
+      if (activeTempDirs.has(full)) continue;
       try {
-        entries = fs.readdirSync(root);
+        const st = fs.lstatSync(full);
+        if (!st.isDirectory() || now - st.mtimeMs <= ttlMs) continue;
+        fs.rmSync(full, { recursive: true, force: true });
+        prunedTempDirs++;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-          console.error("job dir scan failed:", root, e);
+          console.error("orphan job dir prune failed:", full, e);
+        }
+      }
+    }
+
+    let homeEntries: string[] = [];
+    try {
+      homeEntries = fs.readdirSync(this.homeRoot);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.error("job home dir scan failed:", this.homeRoot, e);
+      }
+    }
+    const protectedHomes: string[] = [];
+    const inactiveHomes: Array<{ full: string; mtimeMs: number }> = [];
+
+    for (const name of homeEntries) {
+      if (!JOB_TEMP_DIR_NAME.test(name)) continue;
+      const full = path.join(this.homeRoot, name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(full);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.error("job home dir stat failed:", full, e);
         }
         continue;
       }
-      for (const name of entries) {
-        if (!JOB_TEMP_DIR_NAME.test(name)) continue;
-        const full = path.join(root, name);
-        if (activeDirs.has(full)) continue;
+      if (!st.isDirectory()) continue;
+
+      const isProtected = activeHomeDirs.has(full) || activeTempDirs.has(full);
+      if (isProtected) {
+        protectedHomes.push(full);
+        continue;
+      }
+      if (now - st.mtimeMs > homeTtlMs) {
         try {
-          const st = fs.lstatSync(full);
-          if (!st.isDirectory() || now - st.mtimeMs <= ttlMs) continue;
           fs.rmSync(full, { recursive: true, force: true });
-          if (root === this.tempRoot) prunedTempDirs++;
+          prunedHomeDirs++;
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-            console.error("orphan job dir prune failed:", full, e);
+            console.error("orphan job home dir prune failed:", full, e);
+          }
+        }
+        continue;
+      }
+      inactiveHomes.push({ full, mtimeMs: st.mtimeMs });
+    }
+
+    if (inactiveHomes.length > 0) {
+      let totalHomeBytes = 0;
+      for (const full of protectedHomes) totalHomeBytes += this.dirSizeBytes(full);
+      const remainingInactive = inactiveHomes.map((item) => {
+        const bytes = this.dirSizeBytes(item.full);
+        totalHomeBytes += bytes;
+        return { ...item, bytes };
+      });
+      if (totalHomeBytes > homeMaxBytes) {
+        remainingInactive.sort((a, b) => a.mtimeMs - b.mtimeMs || a.full.localeCompare(b.full));
+        for (const item of remainingInactive) {
+          if (totalHomeBytes <= homeMaxBytes) break;
+          try {
+            fs.rmSync(item.full, { recursive: true, force: true });
+            totalHomeBytes -= item.bytes;
+            prunedHomeDirs++;
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+              console.error("job home cap prune failed:", item.full, e);
+            }
           }
         }
       }
     }
-    return { prunedJobs, prunedTempDirs };
+
+    return { prunedJobs, prunedTempDirs, prunedHomeDirs };
   }
 
   async stopAll(): Promise<void> {
-    await Promise.all([...this.jobs.values()].filter((j) => j.status === "running").map((j) => this.stop({ job_id: j.id })));
+    await Promise.all(
+      [...this.jobs.values()]
+        .filter((j) => j.status === "running" || Boolean(j.reapPromise) || this.groupAlive(j))
+        .map((j) => this.stop({ job_id: j.id })),
+    );
   }
 }

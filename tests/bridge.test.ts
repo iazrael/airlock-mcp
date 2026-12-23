@@ -525,14 +525,14 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
   const jobs = new JobManager(undefined, undefined, homeRoot);
   afterAll(() => jobs.stopAll());
 
-  it("hides bridge secrets, redirects HOME/TMPDIR, and does not inject DATABASE_URL/DB_PATH/DATA_DIR", async () => {
+  it("hides bridge secrets, redirects HOME/TMPDIR, cleans homeDir on exit while keeping job.log, and does not inject DATABASE_URL/DB_PATH/DATA_DIR", async () => {
     process.env.BRIDGE_INTERNAL_SECRET = "topsecret";
     const s = await jobs.start({
       root: ws,
       command: "node",
       args: [
         "-e",
-        "console.log(JSON.stringify({s:process.env.BRIDGE_INTERNAL_SECRET??null,t:process.env.TMPDIR,h:process.env.HOME,db:process.env.DATABASE_URL??null,dp:process.env.DB_PATH??null,dd:process.env.DATA_DIR??null}))",
+        "const fs=require('fs'),path=require('path');fs.writeFileSync(path.join(process.env.HOME,'cache.bin'),'x'.repeat(128));console.log(JSON.stringify({s:process.env.BRIDGE_INTERNAL_SECRET??null,t:process.env.TMPDIR,h:process.env.HOME,hm:fs.statSync(process.env.HOME).mode&0o777,db:process.env.DATABASE_URL??null,dp:process.env.DB_PATH??null,dd:process.env.DATA_DIR??null}))",
       ],
       wait_seconds: 5,
     });
@@ -543,10 +543,42 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     expect(env.s).toBeNull();
     expect(env.t).toMatch(/^\/tmp\/mcp-job-/);
     expect(env.h).toBe(path.join(homeRoot, path.basename(env.t)));
-    expect(fs.statSync(env.h).mode & 0o777).toBe(0o700);
+    expect(env.hm).toBe(0o700);
+    expect(fs.existsSync(env.h)).toBe(false);
+    expect(fs.existsSync(path.join(s.temp_dir, "job.log"))).toBe(true);
+    expect((await jobs.log({ job_id: s.job_id })).total_lines).toBe(1);
     expect(env.db).toBeNull();
     expect(env.dp).toBeNull();
     expect(env.dd).toBeNull();
+  });
+
+  it("reaps leftover same-group grandchildren on natural exit (including SIGTERM-ignoring children) and removes homeDir while keeping job.log", async () => {
+    const script =
+      "const fs=require('fs'),path=require('path'),{spawn}=require('child_process');" +
+      "fs.writeFileSync(path.join(process.env.HOME,'cache.bin'),'payload');" +
+      "const c=spawn('node',['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'});" +
+      "console.log(JSON.stringify({child:c.pid,home:process.env.HOME}));process.exit(0)";
+    const s = await jobs.start({ root: ws, command: "node", args: ["-e", script], wait_seconds: 10 });
+    expect(s.status).toBe("completed");
+    if (!("log_tail" in s)) throw new Error("expected log_tail");
+    const info = JSON.parse(s.log_tail) as { child: number; home: string };
+    expect(alive(info.child)).toBe(false);
+    expect(fs.existsSync(info.home)).toBe(false);
+    expect(fs.existsSync(path.join(s.temp_dir, "job.log"))).toBe(true);
+
+    // stopAll() also waits for an in-flight finish() reap instead of leaking the grandchild/homeDir
+    const jm = new JobManager(undefined, undefined, path.join(tmp, "job-homes-stopall"));
+    const j = await jm.start({ root: ws, command: "node", args: ["-e", script] });
+    let info2: { child: number; home: string } | undefined;
+    for (let i = 0; i < 50 && !info2; i++) {
+      await sleep(50);
+      const st = await jm.status({ job_id: j.job_id });
+      try { info2 = JSON.parse(st.log_tail); } catch { /* not yet */ }
+    }
+    expect(info2).toBeTruthy();
+    await jm.stopAll();
+    expect(alive(info2!.child)).toBe(false);
+    expect(fs.existsSync(info2!.home)).toBe(false);
   });
 
   it("wait_seconds returns early on both job_start and job_status, reports truncation accurately, and job_stop keeps finished status", async () => {
@@ -607,6 +639,8 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     for (let i = 0; i < 30 && (alive(pids!.parent) || alive(pids!.child)); i++) await sleep(100);
     expect(alive(pids!.parent)).toBe(false);
     expect(alive(pids!.child)).toBe(false);
+    expect(fs.existsSync(path.join(homeRoot, path.basename(j.temp_dir)))).toBe(false);
+    expect(fs.existsSync(path.join(j.temp_dir, "job.log"))).toBe(true);
   });
 
   it("blocks ssh/sudo/shells, git push, dash commands (nice bypass), and nonexistent cwd without crashing", async () => {
@@ -798,6 +832,7 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
       const res = jm.prune(5000, futureNow);
       expect(res.prunedJobs).toBe(1);
       expect(res.prunedTempDirs).toBe(1);
+      expect(res.prunedHomeDirs).toBe(1);
       expect(fs.existsSync(finished.temp_dir)).toBe(false);
       expect(fs.existsSync(path.join(homeRoot, path.basename(finished.temp_dir)))).toBe(false);
       expect(fs.existsSync(oldHome)).toBe(false);
@@ -810,6 +845,63 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
       expect(jm.list().jobs.map((j) => j.job_id)).toEqual([running.job_id]);
     } finally {
       await jm.stopAll();
+    }
+
+    // job-homes shorter TTL (1h default vs 24h temp TTL) and total size cap (evicts oldest inactive first)
+    const capTempRoot = fs.mkdtempSync(path.join(tmp, "job-cap-temp-"));
+    const capHomeRoot = path.join(tmp, "job-cap-homes");
+    const capJm = new JobManager(undefined, capTempRoot, capHomeRoot);
+    try {
+      const active = await capJm.start({ root: ws, command: "node", args: ["-e", "setInterval(()=>{},1000)"] });
+      const activeHome = path.join(capHomeRoot, path.basename(active.temp_dir));
+      fs.writeFileSync(path.join(activeHome, "active.bin"), Buffer.alloc(1000));
+
+      const baseNow = Date.now();
+      const mkDir = (rootDir: string, name: string, ageMs: number, bytes = 0) => {
+        const dir = path.join(rootDir, name);
+        fs.mkdirSync(dir, { recursive: true });
+        if (bytes > 0) {
+          fs.mkdirSync(path.join(dir, ".npm"), { recursive: true });
+          fs.writeFileSync(path.join(dir, ".npm", "cache.bin"), Buffer.alloc(bytes));
+        }
+        const t = new Date(baseNow - ageMs);
+        fs.utimesSync(dir, t, t);
+        return dir;
+      };
+
+      const twoHoursMs = 2 * 60 * 60 * 1000;
+      const tempTwoHoursOld = mkDir(capTempRoot, "mcp-job-44444444-4444-4444-8444-444444444444", twoHoursMs, 100);
+      const homeExpired = mkDir(capHomeRoot, "mcp-job-55555555-5555-4555-8555-555555555555", twoHoursMs, 100);
+      const homeOldest = mkDir(capHomeRoot, "mcp-job-66666666-6666-4666-8666-666666666666", 30_000, 500);
+      const homeMiddle = mkDir(capHomeRoot, "mcp-job-77777777-7777-4777-8777-777777777777", 20_000, 500);
+      const homeNewest = mkDir(capHomeRoot, "mcp-job-88888888-8888-4888-8888-888888888888", 10_000, 500);
+      const homeUnrelated = mkDir(capHomeRoot, "mcp-job-custom-keep", twoHoursMs, 2000);
+      const symTarget = fs.mkdtempSync(path.join(tmp, "home-sym-target-"));
+      fs.writeFileSync(path.join(symTarget, "big.bin"), Buffer.alloc(3000));
+      const homeSymlink = path.join(capHomeRoot, "mcp-job-99999999-9999-4999-8999-999999999999");
+      fs.symlinkSync(symTarget, homeSymlink);
+      // Symlink loop & external file symlink inside an inactive home must not loop or inflate dirSizeBytes
+      fs.symlinkSync(homeNewest, path.join(homeNewest, "self-loop"));
+      fs.symlinkSync(path.join(symTarget, "big.bin"), path.join(homeNewest, "ext-big.bin"));
+      const newestTime = new Date(baseNow - 10_000);
+      fs.utimesSync(homeNewest, newestTime, newestTime);
+
+      // Default 24h temp TTL keeps 2h-old temp dir; default 1h home TTL removes 2h-old homeExpired;
+      // 1500B cap keeps active (1000B) + homeNewest (500B) and evicts homeOldest & homeMiddle
+      const capRes = capJm.prune(undefined, baseNow, { homeMaxBytes: 1500 });
+      expect(capRes.prunedTempDirs).toBe(0);
+      expect(capRes.prunedHomeDirs).toBe(3); // homeExpired + homeOldest + homeMiddle
+      expect(fs.existsSync(tempTwoHoursOld)).toBe(true);
+      expect(fs.existsSync(homeExpired)).toBe(false);
+      expect(fs.existsSync(homeOldest)).toBe(false);
+      expect(fs.existsSync(homeMiddle)).toBe(false);
+      expect(fs.existsSync(homeNewest)).toBe(true);
+      expect(fs.existsSync(activeHome)).toBe(true);
+      expect(fs.existsSync(homeUnrelated)).toBe(true);
+      expect(fs.existsSync(symTarget)).toBe(true);
+      expect(fs.existsSync(path.join(symTarget, "big.bin"))).toBe(true);
+    } finally {
+      await capJm.stopAll();
     }
 
     // backup pruning: expired by TTL, capped by maxFiles, never deletes non-backup files or symlinks
