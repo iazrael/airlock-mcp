@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { Worker } from "node:worker_threads";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -233,6 +233,91 @@ export function jobEnv(policy: CommandPolicy, homeDir: string): Record<string, s
   return env;
 }
 
+function findProcessesReferencingDir(dir: string): number[] {
+  if (process.platform === "win32") return [];
+  let output: string;
+  try {
+    output = execFileSync("ps", ["-ax", "-o", "pid=,command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return [];
+  }
+  const needles = [path.resolve(dir)];
+  try {
+    const real = fs.realpathSync(dir);
+    if (!needles.includes(real)) needles.push(real);
+  } catch {
+    // Directory may already be gone; fall back to path.resolve(dir).
+  }
+  const pids: number[] = [];
+  for (const line of output.split("\n")) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    const cmd = match[2];
+    const hit = needles.some((needle) => {
+      const idx = cmd.indexOf(needle);
+      if (idx === -1) return false;
+      const next = cmd[idx + needle.length];
+      return next === undefined || /[\s/"'):,;=]/.test(next);
+    });
+    if (hit) pids.push(pid);
+  }
+  return pids;
+}
+
+function signalPids(pids: number[], sig: NodeJS.Signals): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, sig);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ESRCH" && code !== "EPERM") throw e;
+    }
+  }
+}
+
+async function reapProcessesByDir(dir: string): Promise<void> {
+  let pids = findProcessesReferencingDir(dir);
+  if (pids.length === 0) return;
+  signalPids(pids, "SIGTERM");
+  const termDeadline = Date.now() + 2000;
+  while (Date.now() < termDeadline) {
+    pids = findProcessesReferencingDir(dir);
+    if (pids.length === 0) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  signalPids(pids, "SIGKILL");
+  const killDeadline = Date.now() + 500;
+  while (Date.now() < killDeadline) {
+    pids = findProcessesReferencingDir(dir);
+    if (pids.length === 0) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+function reapProcessesByDirSync(dir: string): void {
+  let pids = findProcessesReferencingDir(dir);
+  if (pids.length === 0) return;
+  signalPids(pids, "SIGTERM");
+  const termDeadline = Date.now() + 2000;
+  while (Date.now() < termDeadline) {
+    pids = findProcessesReferencingDir(dir);
+    if (pids.length === 0) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  signalPids(pids, "SIGKILL");
+  const killDeadline = Date.now() + 500;
+  while (Date.now() < killDeadline) {
+    pids = findProcessesReferencingDir(dir);
+    if (pids.length === 0) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+}
+
 export class JobManager {
   private jobs = new Map<string, Job>();
   private logRegexWorkers = 0;
@@ -424,7 +509,19 @@ export class JobManager {
       job.endedAt = Date.now();
       job.status = job.stopRequested ? "stopped" : job.timedOut ? "timed_out" : code === 0 && !capture?.overflow ? "completed" : "failed";
       const finalize = () => {
-        if (!this.groupAlive(job)) this.removeHomeDir(job);
+        if (!this.groupAlive(job)) {
+          const homeDir = job.homeDir;
+          if (homeDir) {
+            void reapProcessesByDir(homeDir)
+              .catch((e) => console.error("job home process cleanup failed:", homeDir, e))
+              .finally(() => {
+                this.removeHomeDir(job);
+                resolveDone();
+              });
+            return;
+          }
+          this.removeHomeDir(job);
+        }
         resolveDone();
       };
       if (this.groupAlive(job)) {
@@ -878,6 +975,7 @@ export class JobManager {
       }
       if (now - st.mtimeMs > homeTtlMs) {
         try {
+          reapProcessesByDirSync(full);
           fs.rmSync(full, { recursive: true, force: true });
           prunedHomeDirs++;
         } catch (e) {
@@ -903,6 +1001,7 @@ export class JobManager {
         for (const item of remainingInactive) {
           if (totalHomeBytes <= homeMaxBytes) break;
           try {
+            reapProcessesByDirSync(item.full);
             fs.rmSync(item.full, { recursive: true, force: true });
             totalHomeBytes -= item.bytes;
             prunedHomeDirs++;

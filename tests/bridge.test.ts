@@ -581,6 +581,44 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     expect(fs.existsSync(info2!.home)).toBe(false);
   });
 
+  it("reaps detached processes referencing job homeDir on natural exit and before prune deletes an inactive homeDir", async () => {
+    const detachedScript =
+      "const path=require('path'),{spawn}=require('child_process');" +
+      "const marker=path.join(process.env.HOME,'.pm2');" +
+      "const d=spawn('node',['-e',`process.title='fake-pm2 ('+process.argv[1]+')';setInterval(()=>{},1000)`,marker],{detached:true,stdio:'ignore'});" +
+      "d.unref();console.log(JSON.stringify({daemon:d.pid,home:process.env.HOME}));process.exit(0)";
+    const s = await jobs.start({ root: ws, command: "node", args: ["-e", detachedScript], wait_seconds: 10 });
+    expect(s.status).toBe("completed");
+    if (!("log_tail" in s)) throw new Error("expected log_tail");
+    const info = JSON.parse(s.log_tail) as { daemon: number; home: string };
+    expect(alive(info.daemon)).toBe(false);
+    expect(fs.existsSync(info.home)).toBe(false);
+
+    // prune() also reaps detached processes referencing an expired inactive job-home before deleting it
+    const pruneTempRoot = fs.mkdtempSync(path.join(tmp, "job-prune-reap-"));
+    const pruneHomeRoot = fs.mkdtempSync(path.join(tmp, "job-prune-reap-homes-"));
+    const orphanHome = path.join(pruneHomeRoot, "mcp-job-11111111-1111-4111-8111-111111111111");
+    fs.mkdirSync(orphanHome, { recursive: true });
+    const orphanPid = Number(
+      execFileSync(
+        "node",
+        [
+          "-e",
+          "const {spawn}=require('child_process');const p=spawn('node',['-e',\"process.title='fake-pm2 ('+process.argv[1]+')';setInterval(()=>{},1000)\",process.argv[1]],{detached:true,stdio:'ignore'});p.unref();console.log(p.pid);",
+          path.join(orphanHome, ".pm2"),
+        ],
+        { encoding: "utf8" },
+      ).trim(),
+    );
+    await sleep(100);
+    expect(alive(orphanPid)).toBe(true);
+    const pruneJm = new JobManager(undefined, pruneTempRoot, pruneHomeRoot);
+    const res = pruneJm.prune(1000, Date.now() + 2 * 60 * 60 * 1000);
+    expect(res.prunedHomeDirs).toBe(1);
+    expect(alive(orphanPid)).toBe(false);
+    expect(fs.existsSync(orphanHome)).toBe(false);
+  });
+
   it("wait_seconds returns early on both job_start and job_status, reports truncation accurately, and job_stop keeps finished status", async () => {
     const t0 = Date.now();
     const res = await jobs.start({
