@@ -233,17 +233,7 @@ export function jobEnv(policy: CommandPolicy, homeDir: string): Record<string, s
   return env;
 }
 
-function findProcessesReferencingDir(dir: string): number[] {
-  if (process.platform === "win32") return [];
-  let output: string;
-  try {
-    output = execFileSync("ps", ["-ax", "-o", "pid=,command="], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    return [];
-  }
+function buildDirNeedles(dir: string): string[] {
   const needles = [path.resolve(dir)];
   try {
     const real = fs.realpathSync(dir);
@@ -251,7 +241,53 @@ function findProcessesReferencingDir(dir: string): number[] {
   } catch {
     // Directory may already be gone; fall back to path.resolve(dir).
   }
-  const pids: number[] = [];
+  return needles;
+}
+
+function findPm2Pid(dir: string): number | null {
+  const pidPath = path.join(dir, ".pm2", "pm2.pid");
+  let raw: string;
+  try {
+    raw = fs.readFileSync(pidPath, "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (!/^\d+$/.test(raw)) return null;
+  const pid = Number(raw);
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return null;
+  let cmd: string;
+  try {
+    cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+  // Guard against PID reuse while handling macOS PM2 v7 truncating process.title mid-UUID.
+  const basePrefix = path.basename(dir).slice(0, 20);
+  if (!cmd.includes("PM2") || !cmd.includes(basePrefix)) return null;
+  return pid;
+}
+
+function findProcessesReferencingDir(dir: string): number[] {
+  if (process.platform === "win32") return [];
+  const pidSet = new Set<number>();
+  const pm2Pid = findPm2Pid(dir);
+  if (pm2Pid !== null) pidSet.add(pm2Pid);
+
+  let output: string;
+  try {
+    // -E exposes HOME=/PM2_HOME= on macOS/BSD when argv doesn't include the job home dir.
+    const psArgs = process.platform === "darwin" ? ["-axww", "-E", "-o", "pid=,command="] : ["-axww", "-o", "pid=,command="];
+    output = execFileSync("ps", psArgs, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return [...pidSet];
+  }
+  const needles = buildDirNeedles(dir);
   for (const line of output.split("\n")) {
     const match = /^\s*(\d+)\s+(.*)$/.exec(line);
     if (!match) continue;
@@ -264,9 +300,9 @@ function findProcessesReferencingDir(dir: string): number[] {
       const next = cmd[idx + needle.length];
       return next === undefined || /[\s/"'):,;=]/.test(next);
     });
-    if (hit) pids.push(pid);
+    if (hit) pidSet.add(pid);
   }
-  return pids;
+  return [...pidSet];
 }
 
 function signalPids(pids: number[], sig: NodeJS.Signals): void {

@@ -617,6 +617,21 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     expect(res.prunedHomeDirs).toBe(1);
     expect(alive(orphanPid)).toBe(false);
     expect(fs.existsSync(orphanHome)).toBe(false);
+
+    // Simulated macOS PM2 v7 daemon whose process.title truncates the UUID mid-string
+    const truncScript =
+      "const fs=require('fs'),path=require('path'),{spawn}=require('child_process');" +
+      "const pm2Dir=path.join(process.env.HOME,'.pm2');fs.mkdirSync(pm2Dir,{recursive:true});" +
+      "const truncTitle='PM2 v7.0.4: God Daemon ('+path.join(path.dirname(process.env.HOME),path.basename(process.env.HOME).slice(0,22));" +
+      "const d=spawn('node',['-e',\"process.title=process.argv[1];setInterval(()=>{},1000)\",truncTitle],{detached:true,stdio:'ignore',env:{PATH:process.env.PATH}});" +
+      "d.unref();fs.writeFileSync(path.join(pm2Dir,'pm2.pid'),String(d.pid));" +
+      "console.log(JSON.stringify({daemon:d.pid,home:process.env.HOME}));process.exit(0)";
+    const s2 = await jobs.start({ root: ws, command: "node", args: ["-e", truncScript], wait_seconds: 10 });
+    expect(s2.status).toBe("completed");
+    if (!("log_tail" in s2)) throw new Error("expected log_tail");
+    const info2 = JSON.parse(s2.log_tail) as { daemon: number; home: string };
+    expect(alive(info2.daemon)).toBe(false);
+    expect(fs.existsSync(info2.home)).toBe(false);
   });
 
   it("wait_seconds returns early on both job_start and job_status, reports truncation accurately, and job_stop keeps finished status", async () => {
