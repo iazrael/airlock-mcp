@@ -421,8 +421,10 @@ it("classifies quoted source and protected paths in real Git patches", async () 
   expect(patch).not.toContain("hidden-fixture");
 });
 
-it("blocks file-based PR edits before starting gh", async () => {
+it("blocks file-based PR edits and issue comments before starting gh", async () => {
   expect((await call("job_start", { command: "gh", args: ["pr", "edit", "86", "--body-file", "file"] })).code).toBe("COMMAND_BLOCKED");
+  expect((await call("job_start", { command: "gh", args: ["issue", "comment", "12", "--body-file", "file"] })).code).toBe("COMMAND_BLOCKED");
+  expect((await call("job_start", { command: "gh", args: ["issue", "comment", "12"] })).code).toBe("COMMAND_BLOCKED");
 });
 
 it("runs git_write branch_delete and rebase (start/abort/continue) end-to-end via MCP", async () => {

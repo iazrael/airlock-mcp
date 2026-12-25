@@ -368,7 +368,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ with a private per-job HOME (os.homedir() will not locate host CLI installations) and a separate private TMPDIR " +
       "(exception: sanctioned git push keeps real HOME for ssh keys). " +
       `git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, prefer git_push (only "push origin <prefix>/<name>" is allowed; prefixes: ${pushPrefixList}). ` +
-      'gh allows only "pr create/view/list/diff/checks/edit" (GH_TOKEN injected from bridge .env; pr edit accepts optional PR number then inline --title/--body only, pr create blocks -F/-T/--template/--attach/--body-file/--recover). ' +
+      'gh allows only "pr create/view/list/diff/checks/edit" and "issue comment" (GH_TOKEN injected from bridge .env; pr edit accepts optional PR number then inline --title/--body only, pr create and issue comment block -F/-T/--template/--attach/--body-file/--recover; issue comment takes an issue number or URL then inline --body only). ' +
       'For PRs, use command="gh" with args=["pr","view","123","--repo","owner/repo"] to avoid client URL restrictions. ' +
       `rg/grep block --hidden/--no-ignore/-u/-. Pass wait_seconds (1..${MAX_WAIT_SECONDS}) for short commands to get exit_code and log_tail in one round-trip.`,
     inputSchema: {

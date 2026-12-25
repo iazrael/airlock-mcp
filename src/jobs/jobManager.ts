@@ -34,7 +34,7 @@ const BLOCKED_BINARIES = new Set([
   "script", "screen", "tmux", "launchctl", "open", "osascript", "expect",
 ]);
 const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
-// gh carries the account's GitHub privileges; only PR flow is sanctioned
+// gh carries the account's GitHub privileges; only the PR flow and inline issue comments are sanctioned
 const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks", "edit"]);
 const JOB_ENV_KEYS = new Set(["NODE_ENV", "TZ", "CI", "NO_COLOR", "FORCE_COLOR"]);
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
@@ -102,7 +102,7 @@ interface GitPushCapture {
 export interface CommandPolicy {
   /** true only for the sanctioned `git push origin <prefix>/<name>` shape, which needs the real HOME for ssh key auth. */
   keepHome: boolean;
-  /** true for allowed gh pr-* calls: GH_TOKEN gets injected instead of the machine-wide gh login. */
+  /** true for allowed gh pr-* calls and gh issue comment: GH_TOKEN gets injected instead of the machine-wide gh login. */
   gh: boolean;
   /** true for any git command: hooks are force-disabled and terminal prompts suppressed at spawn. */
   git: boolean;
@@ -196,8 +196,27 @@ export function validateCommand(command: string, args: string[], pushPrefixes: s
     return { keepHome: false, gh: false, git: true };
   }
   if (base === "gh") {
-    if (args[0] !== "pr" || !GH_ALLOWED.has(args[1] ?? "")) {
-      throw new BridgeError("COMMAND_BLOCKED", 'gh only allows "pr create/view/list/diff/checks/edit"');
+    const sub = args[0];
+    const isIssueComment = sub === "issue" && args[1] === "comment";
+    if (!(sub === "pr" && GH_ALLOWED.has(args[1] ?? "")) && !isIssueComment) {
+      throw new BridgeError("COMMAND_BLOCKED", 'gh only allows "pr create/view/list/diff/checks/edit" and "issue comment"');
+    }
+    if (isIssueComment) {
+      if (hasBlockedGhCreateFlags(args.slice(2))) {
+        throw new BridgeError("COMMAND_BLOCKED", "-F/-T/--template/--attach/--body-file/--recover read local files into the comment body; use inline --body");
+      }
+      // A missing body would make gh open an interactive editor that hangs the job until timeout.
+      let hasBody = false;
+      for (let i = 2; i < args.length; i++) {
+        if (args[i] === "--") break;
+        if (args[i] === "--body" || args[i] === "-b") {
+          if (args[i + 1] === undefined) throw new BridgeError("COMMAND_BLOCKED", "issue comment --body requires a value");
+          hasBody = true;
+          i++; // skip the inline value token
+          continue;
+        }
+      }
+      if (!hasBody) throw new BridgeError("COMMAND_BLOCKED", "issue comment requires inline --body");
     }
     if (args[1] === "edit") {
       let i = /^[1-9]\d*$/.test(args[2] ?? "") ? 3 : 2;

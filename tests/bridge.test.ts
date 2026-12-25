@@ -725,6 +725,7 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     const restore = () => { if (saved === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = saved; };
     delete process.env.GH_TOKEN;
     expect(() => validateCommand("gh", ["pr", "view"])).toThrow(/GH_TOKEN/);
+    expect(() => validateCommand("gh", ["issue", "comment", "12", "--body", "x"])).toThrow(/GH_TOKEN/);
     process.env.GH_TOKEN = "github_pat_testtoken1234567890";
     expect(validateCommand("gh", ["pr", "view"])).toEqual({ keepHome: false, gh: true, git: false });
     expect(validateCommand("gh", ["pr", "create", "--repo", "x/y", "--title", "t"]).gh).toBe(true);
@@ -737,7 +738,15 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
       ["pr", "create", "-T", "/tmp/x"], ["pr", "create", "-T=/tmp/x"], ["pr", "create", "--template", "/tmp/x"],
       ["pr", "create", "--template=/tmp/x"], ["pr", "create", "--attach", "/tmp/x"], ["pr", "create", "--attach=/tmp/x"],
       ["pr", "create", "-dF", "/tmp/x"], ["pr", "create", "-fT", "/tmp/x"],
-      ["pr", "create", "--recover", "/tmp/x"], ["pr", "create", "--recover=/tmp/x"]]) {
+      ["pr", "create", "--recover", "/tmp/x"], ["pr", "create", "--recover=/tmp/x"],
+      ["issue"], ["issue", "view"], ["issue", "list"], ["issue", "create"], ["issue", "close"],
+      ["issue", "comment"], ["issue", "comment", "12"], ["issue", "comment", "12", "-b"],
+      ["issue", "comment", "12", "--edit-last"], ["issue", "comment", "12", "--body-file", "f"],
+      ["issue", "comment", "12", "--body-file=f"], ["issue", "comment", "12", "-F", "f"],
+      ["issue", "comment", "12", "-bF", "f"], ["issue", "comment", "12", "--template", "t"],
+      ["issue", "comment", "12", "--attach", "f"], ["issue", "comment", "12", "--attach=f"],
+      ["issue", "comment", "12", "--", "--body", "x"], ["issue", "comment", "12", "--body=x"],
+      ["issue", "comment", "12", "-bx"]]) {
       expect(() => validateCommand("gh", a as string[]), JSON.stringify(a)).toThrow(/COMMAND_BLOCKED/);
     }
     expect(validateCommand("gh", ["pr", "create", "-t", "title", "-b", "body"]).gh).toBe(true);
@@ -745,6 +754,12 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     expect(validateCommand("gh", ["pr", "view", "-t", "{{.title}}"]).gh).toBe(true);
     expect(validateCommand("gh", ["pr", "view", "--template", "{{.title}}"]).gh).toBe(true);
     expect(validateCommand("gh", ["pr", "list", "--template", "{{.title}}"]).gh).toBe(true);
+    expect(validateCommand("gh", ["issue", "comment", "12", "--body", "text"]).gh).toBe(true);
+    expect(validateCommand("gh", ["issue", "comment", "12", "-b", "- note\n- more"]).gh).toBe(true);
+    expect(validateCommand("gh", ["issue", "comment", "12", "--create-if-none", "--body", "x"]).gh).toBe(true);
+    expect(validateCommand("gh", ["issue", "comment", "12", "--body", "-F looks like a flag"]).gh).toBe(true);
+    expect(validateCommand("gh", ["issue", "comment", "12", "--edit-last", "--body", "x"]).gh).toBe(true);
+    expect(validateCommand("gh", ["issue", "comment", "https://github.com/x/y/issues/12", "--body", "x"]).gh).toBe(true);
 
     expect(validateCommand("git", ["push", "origin", "wt/feat"])).toEqual({ keepHome: true, gh: false, git: true });
     for (const b of ["feat/model-picker-redesign", "fix/null-guard", "docs/sync-skill", "chore/deps", "refactor/menu", "perf/list", "test/x", "wt/feat"]) {
@@ -1321,6 +1336,7 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["project_check", "host user privileges"],
         ["job_start", "prefer project_check"],
         ["job_start", "pr edit"],
+        ["job_start", "issue comment"],
         ["job_start", "os.homedir()"],
         ["job_start", "1..30"],
         ["job_status", "only_failures"],
