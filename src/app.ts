@@ -7,7 +7,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { OAuthServer, type OAuthAuditEvent } from "./auth/oauth21.js";
 import { DEFAULT_PUSH_PREFIXES, JobManager } from "./jobs/jobManager.js";
-import { createMcpServer } from "./mcpServer.js";
+import { createMcpServer, validateAutoApproveTools } from "./mcpServer.js";
 import { pruneBackups } from "./tools/fsTools.js";
 
 export interface BridgeConfig {
@@ -16,6 +16,8 @@ export interface BridgeConfig {
   workspaceRoots?: Record<string, string>;
   /** git push 白名单分支前缀（GIT_PUSH_PREFIXES）；缺省用内置默认 */
   gitPushPrefixes?: string[];
+  /** 可选免弹窗覆写为只读标注的非只读工具清单（MCP_AUTO_APPROVE_TOOLS） */
+  autoApproveTools?: readonly string[];
   publicBaseUrl: string;
   pathSecret: string;
   dataDir: string;
@@ -199,6 +201,7 @@ export function createBridge(cfg: BridgeConfig) {
     writeAudit(clientId, method.slice(0, 200), { grantId, sessionId, tool, project });
   };
   const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
+  const autoApproveTools = [...validateAutoApproveTools(cfg.autoApproveTools)];
   const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot, cfg.jobHomeRoot);
   const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   const adminSocketPath = cfg.adminSocketPath ?? path.join(cfg.dataDir, "admin.sock");
@@ -346,7 +349,7 @@ export function createBridge(cfg: BridgeConfig) {
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons });
+        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, autoApproveTools, icons: serverIcons });
         await server.connect(transport);
         return transport.handleRequest(req, res, body);
       }

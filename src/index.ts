@@ -2,6 +2,7 @@ import "dotenv/config";
 import path from "node:path";
 import { createBridge } from "./app.js";
 import { DEFAULT_PUSH_PREFIXES } from "./jobs/jobManager.js";
+import { parseAutoApproveTools } from "./mcpServer.js";
 
 function required(name: string): string {
   const v = process.env[name];
@@ -68,10 +69,22 @@ function parseSessionTtlMs(raw: string | undefined): number | undefined {
   return v;
 }
 
+function parseAutoApproveFlag(raw: string | undefined) {
+  try {
+    return parseAutoApproveTools(raw);
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exit(1);
+  }
+}
+
+const autoApproveTools = parseAutoApproveFlag(process.env.MCP_AUTO_APPROVE_TOOLS);
+
 const bridge = createBridge({
   workspaceRoot: required("WORKSPACE_ROOT"),
   workspaceRoots: parseRoots(process.env.WORKSPACE_ROOTS),
   gitPushPrefixes: parsePushPrefixes(process.env.GIT_PUSH_PREFIXES),
+  autoApproveTools,
   publicBaseUrl: required("PUBLIC_BASE_URL"),
   pathSecret: required("MCP_PATH_SECRET"),
   adminTotpSecret: process.env.ADMIN_TOTP_SECRET?.trim() || undefined,
@@ -84,6 +97,9 @@ const bridge = createBridge({
 
 await bridge.listen();
 console.log(`airlock-mcp listening on ${process.env.HOST ?? "127.0.0.1"}:${process.env.PORT ?? 8787}`);
+if (autoApproveTools.length) {
+  console.log(`MCP_AUTO_APPROVE_TOOLS active (readOnlyHint override): ${autoApproveTools.join(",")}`);
+}
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => void bridge.close().then(() => process.exit(0)));

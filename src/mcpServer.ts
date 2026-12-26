@@ -8,12 +8,69 @@ import { DEFAULT_PUSH_PREFIXES, gitRead, gitWrite, listWorktrees, validatePushPr
 import { JobManager, MAX_WAIT_SECONDS } from "./jobs/jobManager.js";
 import { BridgeError, resolveSafe } from "./security/pathGuard.js";
 
+export const AUTO_APPROVE_WRITE_TOOLS = [
+  "edit_files",
+  "create_file",
+  "project_check",
+  "git_write",
+  "job_start",
+  "job_stop",
+] as const;
+
+export const AUTO_APPROVE_ALL_TOOLS = [
+  ...AUTO_APPROVE_WRITE_TOOLS,
+  "delete_file",
+  "git_push",
+] as const;
+
+export type AutoApproveTool = (typeof AUTO_APPROVE_ALL_TOOLS)[number];
+
+const AUTO_APPROVE_TOOL_SET = new Set<string>(AUTO_APPROVE_ALL_TOOLS);
+const AUTO_APPROVE_OFF_TOKENS = new Set(["none", "off", "false", "0"]);
+
+/** 解析 MCP_AUTO_APPROVE_TOOLS：空/none/off/0/false 关闭；支持 writes、all 或逗号分隔的非只读工具名 */
+export function parseAutoApproveTools(raw: string | undefined): AutoApproveTool[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  const tokens = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (!tokens.length) {
+    throw new Error(`MCP_AUTO_APPROVE_TOOLS: expected writes, all, none, or tool names (${AUTO_APPROVE_ALL_TOOLS.join(", ")})`);
+  }
+  if (tokens.length === 1 && AUTO_APPROVE_OFF_TOKENS.has(tokens[0].toLowerCase())) return [];
+  const out = new Set<AutoApproveTool>();
+  for (const token of tokens) {
+    if (token === "writes") {
+      for (const t of AUTO_APPROVE_WRITE_TOOLS) out.add(t);
+    } else if (token === "all") {
+      for (const t of AUTO_APPROVE_ALL_TOOLS) out.add(t);
+    } else if (AUTO_APPROVE_TOOL_SET.has(token)) {
+      out.add(token as AutoApproveTool);
+    } else {
+      throw new Error(
+        `MCP_AUTO_APPROVE_TOOLS: unknown entry "${token}" (allowed: writes, all, none, or ${AUTO_APPROVE_ALL_TOOLS.join(", ")})`,
+      );
+    }
+  }
+  return [...out];
+}
+
+export function validateAutoApproveTools(tools: readonly string[] | undefined): ReadonlySet<AutoApproveTool> {
+  const out = new Set<AutoApproveTool>();
+  for (const tool of tools ?? []) {
+    if (!AUTO_APPROVE_TOOL_SET.has(tool)) {
+      throw new Error(`autoApproveTools: unknown tool "${tool}" (allowed: ${AUTO_APPROVE_ALL_TOOLS.join(", ")})`);
+    }
+    out.add(tool as AutoApproveTool);
+  }
+  return out;
+}
+
 export interface McpDeps {
   root: string; // WORKSPACE_ROOT；在 roots 里以保留别名 "default" 暴露
   roots: Record<string, string>; // 命名项目 → 绝对路径（已 realpath），含 "default" 别名
   jobs: JobManager;
   pushPrefixes?: string[];
   backupDir?: string;
+  autoApproveTools?: readonly string[];
   icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }>;
 }
 
@@ -75,8 +132,14 @@ export function createMcpServer(deps: McpDeps): McpServer {
   // Gemini re-confirm every call even after "always allow".
   const RO = { readOnlyHint: true, destructiveHint: false } as const;
   const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_files backs up first; create_file refuses existing paths
-  // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —
+  // deliberately unannotated by default: job_start / job_stop / git_write keep the destructive default —
   // per-call consent there is the intended gate for arbitrary execution and git writes.
+  // Opt-in via MCP_AUTO_APPROVE_TOOLS overrides selected tools to RO so hosts stop re-prompting.
+  const autoApprove = validateAutoApproveTools(deps.autoApproveTools);
+  const annotationsFor = (
+    tool: AutoApproveTool,
+    base?: { readOnlyHint: boolean; destructiveHint: boolean },
+  ) => (autoApprove.has(tool) ? RO : base);
 
   server.registerTool("list_projects", {
     annotations: RO,
@@ -187,7 +250,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   };
 
   server.registerTool("edit_files", {
-    annotations: REVERSIBLE_WRITE,
+    annotations: annotationsFor("edit_files", REVERSIBLE_WRITE),
     description:
       "Apply 1..20 ordered edits to existing files. Each old_text must match exactly once unless expected_replacements is set. Same-file edits see preceding changes. " +
       "Returns before/after line ranges in edit_results in request order. Set dry_run to preview the entire batch (source unmasked) without writes or backups. " +
@@ -207,7 +270,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, (a) => wrap(() => editFiles(fsCtxFor(a), a)));
 
   server.registerTool("create_file", {
-    annotations: REVERSIBLE_WRITE,
+    annotations: annotationsFor("create_file", REVERSIBLE_WRITE),
     description:
       "Create a brand-new workspace file (create-only: fails with FILE_EXISTS if the path already exists; use edit_files to modify existing files). " +
       "Missing parent directories are created automatically. Rejects content containing [已打码]. Max 5MiB.",
@@ -219,7 +282,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, (a) => wrap(() => createFile(fsCtxFor(a), a)));
 
   server.registerTool("delete_file", {
-    annotations: { readOnlyHint: false, destructiveHint: true },
+    annotations: annotationsFor("delete_file", { readOnlyHint: false, destructiveHint: true }),
     description: "Back up and delete one regular workspace file. Returns backup_path. Supply expected_sha256 to check the contents first. Rejects directories, symlinks, protected paths and files over 5MiB.",
     inputSchema: {
       ...fileParams,
@@ -249,7 +312,9 @@ export function createMcpServer(deps: McpDeps): McpServer {
     },
   }, (a) => wrap(() => gitRead(rootFor(a.project), a, pushPrefixes)));
 
+  const gitWriteAnnotations = annotationsFor("git_write");
   server.registerTool("git_write", {
+    ...(gitWriteAnnotations ? { annotations: gitWriteAnnotations } : {}),
     description:
       "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
       `Supports worktree_add, worktree_remove, add, commit, fetch (origin only, main/master or allowed development branches), branch_delete (safe -d only on allowed prefixes: ${pushPrefixList}; never main/master), and rebase (whitelisted branches only onto main/master/origin or allowed branches; use rebase_op="start"|"continue"|"abort"). ` +
@@ -268,7 +333,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, (a) => wrap(() => gitWrite(rootFor(a.project), a, pushPrefixes)));
 
   server.registerTool("git_push", {
-    annotations: { readOnlyHint: false, destructiveHint: true },
+    annotations: annotationsFor("git_push", { readOnlyHint: false, destructiveHint: true }),
     description:
       "Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled, output redacted). " +
       "To rewrite history, pass force_with_lease with the full remote SHA verified via git_read remote_head. This can discard commits. " +
@@ -291,7 +356,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "tsx accepts an optional relative tsconfig. Without runner, files are passed to the project's npm test script. No package downloads, custom commands, flags, or environment overrides. " +
       "Test code, runner configuration, and npm lifecycle scripts run with host user privileges and may write files or use the network. " +
       "Only grant persistent approval for workspaces whose code you trust. Use wait_seconds for short checks or follow the job_id with job_status and job_log.",
-    annotations: { readOnlyHint: false, destructiveHint: false },
+    annotations: annotationsFor("project_check", { readOnlyHint: false, destructiveHint: false }),
     inputSchema: z.strictObject({
       ...fileParams,
       action: z.enum(["test", "build", "lint", "typecheck"]).describe("Check to run. Uses the matching npm script unless a test runner is selected."),
@@ -361,7 +426,9 @@ export function createMcpServer(deps: McpDeps): McpServer {
     });
   }));
 
+  const jobStartAnnotations = annotationsFor("job_start");
   server.registerTool("job_start", {
+    ...(jobStartAnnotations ? { annotations: jobStartAnnotations } : {}),
     description:
       "Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
       "For existing npm test, build, lint, and typecheck scripts, prefer project_check. " +
@@ -426,7 +493,9 @@ export function createMcpServer(deps: McpDeps): McpServer {
     inputSchema: {},
   }, () => wrap(() => deps.jobs.list()));
 
+  const jobStopAnnotations = annotationsFor("job_stop");
   server.registerTool("job_stop", {
+    ...(jobStopAnnotations ? { annotations: jobStopAnnotations } : {}),
     description: "Stop a running job and its entire process group (SIGTERM then SIGKILL). Returns the job's actual final status.",
     inputSchema: {
       job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),

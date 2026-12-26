@@ -59,7 +59,7 @@ openssl rand -hex 16
 - `PUBLIC_BASE_URL`：公网 HTTPS 基址（如 `https://bridge.example.com`）
 - `MCP_PATH_SECRET`：32+ 位 `[A-Za-z0-9_-]` 随机前缀
 
-可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`ADMIN_TOTP_SECRET`（同意页 6 位 TOTP 密钥，可用 `npm run airlock -- totp-init` 生成）、`REQUIRE_DEPLOYER_AUTH`（设为 `1` 时连 30 分钟临时授权也强制部署者验证）、`MCP_SESSION_TTL_MS`（MCP 会话空闲超时毫秒数，默认 4 小时）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
+可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`ADMIN_TOTP_SECRET`（同意页 6 位 TOTP 密钥，可用 `npm run airlock -- totp-init` 生成）、`REQUIRE_DEPLOYER_AUTH`（设为 `1` 时连 30 分钟临时授权也强制部署者验证）、`MCP_AUTO_APPROVE_TOOLS`（可选将指定写/任务工具的 MCP `annotations` 覆写为只读以减少 Gemini 网页端重复弹窗；支持 `writes`、`all`、`none` 或逗号分隔的非只读工具名，默认关闭；修改重启后需在客户端重连刷新工具清单）、`MCP_SESSION_TTL_MS`（MCP 会话空闲超时毫秒数，默认 4 小时）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
 
 ### 3. 构建、测试与启动
 

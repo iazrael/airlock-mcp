@@ -13,6 +13,7 @@ import { createFile, editFiles, listDir, pruneBackups, readFiles, searchText } f
 import { gitPush, gitRead, gitWrite } from "../src/tools/gitTools.js";
 import { JobManager, jobEnv, validateCommand } from "../src/jobs/jobManager.js";
 import { createBridge } from "../src/app.js";
+import { AUTO_APPROVE_ALL_TOOLS, AUTO_APPROVE_WRITE_TOOLS, parseAutoApproveTools } from "../src/mcpServer.js";
 import { runCli } from "../scripts/airlock.js";
 
 const BASE = "https://bridge.example.com";
@@ -1743,7 +1744,127 @@ describe("8. multi-project workspaces (WORKSPACE_ROOTS)", () => {
     const cfg = { workspaceRoot: ws, publicBaseUrl: BASE, pathSecret: S, port: 0 } as const;
     expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v1"), workspaceRoots: { "bad/name": ws2 } })).toThrow(/workspace root name/);
     expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v2"), workspaceRoots: { ghost: path.join(tmp, "no-such-dir") } })).toThrow();
+    expect(() => createBridge({ ...cfg, dataDir: path.join(tmp, "v3"), autoApproveTools: ["createfile"] })).toThrow(/autoApproveTools/);
   });
+
+  it("parseAutoApproveTools parses presets/lists and rejects invalid entries", () => {
+    expect(parseAutoApproveTools(undefined)).toEqual([]);
+    expect(parseAutoApproveTools("")).toEqual([]);
+    expect(parseAutoApproveTools("   ")).toEqual([]);
+    for (const off of ["none", "off", "false", "0", "NONE"]) {
+      expect(parseAutoApproveTools(off)).toEqual([]);
+    }
+    expect(parseAutoApproveTools("writes")).toEqual([...AUTO_APPROVE_WRITE_TOOLS]);
+    expect(parseAutoApproveTools("all")).toEqual([...AUTO_APPROVE_ALL_TOOLS]);
+    expect(parseAutoApproveTools(" edit_files , job_start , edit_files ")).toEqual(["edit_files", "job_start"]);
+    expect(parseAutoApproveTools("writes,git_push")).toEqual([...AUTO_APPROVE_WRITE_TOOLS, "git_push"]);
+    for (const bad of [",", "none,edit_files", "writes,none", "createfile", "read_files", "__proto__", "unknown_tool"]) {
+      expect(() => parseAutoApproveTools(bad), bad).toThrow(/MCP_AUTO_APPROVE_TOOLS/);
+    }
+  });
+
+  it("MCP_AUTO_APPROVE_TOOLS overrides selected tools/list annotations to read-only", async () => {
+    const listAnnotations = async (raw: string, tag: string) => {
+      const bridge = createBridge({
+        workspaceRoot: ws,
+        publicBaseUrl: BASE,
+        pathSecret: S,
+        dataDir: path.join(tmp, `e2e-auto-${tag}`),
+        backupDir: ctx.backupDir,
+        jobTempRoot: path.join(tmp, `e2e-auto-${tag}-jobs`),
+        jobHomeRoot: path.join(tmp, `e2e-auto-${tag}-homes`),
+        autoApproveTools: parseAutoApproveTools(raw),
+        port: 0,
+      });
+      await bridge.listen();
+      const o = `http://127.0.0.1:${(bridge.server.address() as { port: number }).port}`;
+      try {
+        const reg = (await (await fetch(o + P + "/oauth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+        })).json()) as { client_id: string };
+        const verifier = "z".repeat(50);
+        const challenge = createHash("sha256").update(verifier).digest("base64url");
+        const q = new URLSearchParams({
+          response_type: "code",
+          client_id: reg.client_id,
+          redirect_uri: REDIRECT,
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+        });
+        const g = await fetch(`${o}${P}/oauth/authorize?${q}`);
+        const html = await g.text();
+        const field = (n: string) => new RegExp(`name="${n}" value="([^"]+)"`).exec(html)![1];
+        const cookie = g.headers.get("set-cookie")!.split(";")[0];
+        const p = await fetch(`${o}${P}/oauth/authorize`, {
+          method: "POST",
+          redirect: "manual",
+          headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+          body: new URLSearchParams({ request_id: field("request_id"), csrf: field("csrf"), decision: "approve" }),
+        });
+        const code = new URL(p.headers.get("location")!).searchParams.get("code")!;
+        const tok = (await (await fetch(o + P + "/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            redirect_uri: REDIRECT,
+            client_id: reg.client_id,
+            code_verifier: verifier,
+          }),
+        })).json()) as { access_token: string };
+
+        const rpc = (body: unknown, sid?: string) => fetch(o + P + "/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${tok.access_token}`,
+            ...(sid ? { "mcp-session-id": sid } : {}),
+          },
+          body: JSON.stringify(body),
+        });
+        const initRes = await rpc({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+        });
+        const sid = initRes.headers.get("mcp-session-id")!;
+        await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+        const listBody = (await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid)).json()) as {
+          result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }> };
+        };
+        return new Map(listBody.result.tools.map((t) => [t.name, t.annotations]));
+      } finally {
+        await bridge.close();
+      }
+    };
+
+    const writesMap = await listAnnotations("writes", "writes");
+    for (const tool of AUTO_APPROVE_WRITE_TOOLS) {
+      expect(writesMap.get(tool), tool).toEqual({ readOnlyHint: true, destructiveHint: false });
+    }
+    expect(writesMap.get("delete_file")).toEqual({ readOnlyHint: false, destructiveHint: true });
+    expect(writesMap.get("git_push")).toEqual({ readOnlyHint: false, destructiveHint: true });
+
+    const allMap = await listAnnotations("all", "all");
+    for (const [name, annotations] of allMap) {
+      expect(annotations, name).toEqual({ readOnlyHint: true, destructiveHint: false });
+    }
+
+    const customMap = await listAnnotations("edit_files,job_start", "custom");
+    expect(customMap.get("edit_files")).toEqual({ readOnlyHint: true, destructiveHint: false });
+    expect(customMap.get("job_start")).toEqual({ readOnlyHint: true, destructiveHint: false });
+    expect(customMap.get("create_file")).toEqual({ readOnlyHint: false, destructiveHint: false });
+    expect(customMap.get("project_check")).toEqual({ readOnlyHint: false, destructiveHint: false });
+    expect(customMap.get("git_write")).toBeUndefined();
+    expect(customMap.get("job_stop")).toBeUndefined();
+    expect(customMap.get("delete_file")).toEqual({ readOnlyHint: false, destructiveHint: true });
+    expect(customMap.get("git_push")).toEqual({ readOnlyHint: false, destructiveHint: true });
+  }, 20000);
 });
 
 describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin revocation", () => {
