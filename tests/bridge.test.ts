@@ -8,6 +8,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { OAuthServer } from "../src/auth/oauth21.js";
 import { computeTotp, decodeBase32, generateTotpSecret, verifyTotp } from "../src/auth/totp.js";
+import { StreamRedactor } from "../src/security/credentialPrivacy.js";
 import { isSecretPath, resolveSafe } from "../src/security/pathGuard.js";
 import { createFile, editFiles, listDir, pruneBackups, readFiles, searchText } from "../src/tools/fsTools.js";
 import { gitPush, gitRead, gitWrite } from "../src/tools/gitTools.js";
@@ -698,7 +699,16 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     await expect(jobs.start({ root: ws, command: "node", args: ["-v"], cwd: "no-such-dir" })).rejects.toThrow(/CWD_NOT_FOUND/);
   });
 
-  it("persists job output verbatim and strips ANSI colour codes only on read", async () => {
+  it("keeps test counts and handles split credentials and long lines consistently", () => {
+    const line = "x".repeat(65538);
+    for (const chunks of [[line + "\n"], [line, "\n"]]) {
+      const stream = new StreamRedactor();
+      const output = ["passed: 24\n", ...chunks, "API_TO", "KEN=fixture\n", "ok"].map(chunk => stream.feed(chunk)).join("") + stream.end();
+      expect(output === "passed: 24\n[已打码]\nAPI_TOKEN=[已打码]\nok").toBe(true);
+    }
+  });
+
+  it("redacts job output before writing to disk and returning the tail", async () => {
     const s = await jobs.start({
       root: ws,
       command: "node",
@@ -714,11 +724,10 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     });
     expect(s.status).toBe("completed");
     if (!("log_tail" in s)) throw new Error("expected log_tail");
-    expect(s.log_tail).toBe("API_TOKEN=supersecret_disk_value_123\n中文");
-    // the log on disk keeps the raw bytes; only what is returned to the client is cleaned
+    expect(s.log_tail).toBe("API_TOKEN=[已打码]\n中文");
     const diskLog = fs.readFileSync(path.join(s.temp_dir, "job.log"), "utf8");
-    expect(diskLog).toContain("API_TOKEN=supersecret_disk_value_123");
-    expect(diskLog).toContain("\u001b[31m中文\u001b[39m");
+    expect(diskLog).not.toContain("supersecret_disk_value_123");
+    expect(diskLog).toContain("API_TOKEN=[已打码]\n中文");
     expect((await jobs.log({ job_id: s.job_id, query: "中文" })).lines[0].text).toBe("中文");
   });
 
@@ -1474,7 +1483,11 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       ]) {
         expect(byName.get(name)?.description, name).toContain(hint);
       }
-      // content redaction is gone: no tool may still advertise the marker
+      for (const name of ["project_check", "job_start", "git_push", "job_status", "job_log"]) {
+        expect(byName.get(name)?.description, name).toContain("recognized credentials");
+        const key = name === "job_log" ? "query" : "wait_seconds";
+        expect(byName.get(name)?.inputSchema.properties?.[key]?.description, name).toContain("redacted");
+      }
       for (const t of tools) {
         expect(t.description, t.name).not.toMatch(/\b(read_file|edit_file)\b/);
         expect(t.description, t.name).not.toContain("[已打码]");

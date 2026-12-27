@@ -1,5 +1,5 @@
 # Agent 工具使用
-> 基准：51a53a0 / 2026-12-27
+> 基准：c4e0623 / 2026-12-27
 
 ## 在指定工作树修改文件
 
@@ -11,7 +11,7 @@
 {"project":"cloudcli","cwd":".worktrees/bot-memory","query":"finishRun","glob":["*.ts","!*.test.ts"]}
 ```
 
-文件读取、搜索、编辑预览、Git 输出和任务日志全部保留原文，包括配置文件里的凭据，不做打码。`.env`、`.env.local` 这类环境文件、`.ssh`、`*.pem`、`*.key` 按路径直接拒绝读取；`.env.example`、`.env.sample`、`.env.template`、`.env.dist` 是模板，照常读写。不要把凭据提交进仓库，也别让任务把密钥打进日志。搜索返回 `SEARCH_TIMEOUT` 时缩小目录或简化正则。
+文件读取、搜索、编辑预览、Git 补丁保留原文，包括配置文件里的凭据，不做打码。`.env`、`.env.local` 这类环境文件、`.ssh`、`*.pem`、`*.key` 按路径直接拒绝读取；`.env.example`、`.env.sample`、`.env.template`、`.env.dist` 是模板，照常读写。不要把凭据提交进仓库，也别让任务把密钥打进日志。搜索返回 `SEARCH_TIMEOUT` 时缩小目录或简化正则。
 
 用 `read_files` 一次获取多段源码。按请求顺序检查每项的内容或错误码。遇到 `OUTPUT_LIMIT` 时缩小行范围或减少文件数。编辑时去掉行号。
 
@@ -62,6 +62,8 @@
 客户端支持按工具设「始终允许」时，可以单独为 `project_check` 设置。测试代码、执行器配置和 npm 生命周期脚本仍以宿主用户权限运行，可能写文件和联网。只在信任工作区代码时开启，切换到不信任的项目或分支前撤销。通用命令继续使用 `job_start` 并逐次确认。
 
 ## 找到长日志中间的错误
+
+任务输出写入 `job.log` 或返回客户端前，会把能识别的凭据替换成 `[已打码]`。这也适用于 `git_push` 直接返回的输出。按脱敏后的文本搜索。规则可能漏掉未知格式，也可能误判普通文本，别让脚本打印密钥。
 
 `project_check`、`job_start`、`job_status` 和 `git_push` 的 `wait_seconds` 上限统一为 55 秒（`0..55`，留在 60 秒客户端/代理超时之内）。普通任务的 `os.homedir()` 指向隔离目录，查不到宿主用户目录里的 CLI。任务默认不输出颜色码（`NO_COLOR=1`、`FORCE_COLOR=0`），npm 不提示升级；返回的 `log_tail` 和 `job_log` 内容已按行去掉 ANSI 转义。
 

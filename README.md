@@ -32,7 +32,7 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 | 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 破坏性 | 工作树查询、受控拉取/暂存（含 `.` 和子目录，逐文件过敏感路径检查）/安全删分支（`-d`）/白名单变基、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
 | 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 直接启动进程，支持短等待、自定义环境变量（保留键除外）、日志分页和正则检索 |
 
-- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.env.*`（`.env.example`、`.env.sample` 这类模板除外）、`.ssh`/`*.pem`/`*.key`（文件、Git 输出与任务日志原样返回，不打码）、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
+- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.env.*`（`.env.example`、`.env.sample` 这类模板除外）、`.ssh`/`*.pem`/`*.key`（文件和 Git 补丁原样返回，任务输出在写盘和返回前对可识别凭据打码）、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
 
 ## 快速开始
 

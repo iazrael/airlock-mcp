@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { StreamRedactor } from "../security/credentialPrivacy.js";
 import { BridgeError, resolveSafe } from "../security/pathGuard.js";
 import { DEFAULT_PUSH_PREFIXES, MAX_GIT_BUFFER_BYTES, MAX_GIT_OUTPUT_CHARS, prepareGitPush, validatePushBranch, validatePushPrefixes, type GitPushInput } from "../tools/gitTools.js";
 
@@ -291,11 +291,6 @@ const next = (i) => {
 next(0);
 `;
 
-// CSI (colour, cursor) and OSC (title, hyperlink) escape sequences never span lines, so a per-line drop is enough.
-// The OSC terminator is required: an unterminated sequence is left as-is instead of eating the rest of the line.
-const ANSI_RE = /\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g;
-const stripAnsi = (line: string) => line.replace(ANSI_RE, "");
-
 function buildDirNeedles(dir: string): string[] {
   const needles = [path.resolve(dir)];
   try {
@@ -469,13 +464,11 @@ export class JobManager {
       throw new BridgeError("GIT_TIMEOUT", `git command timed out after ${push.timeoutS}s`);
     }
     if (capture.overflow) throw new BridgeError("GIT_FAILED", "git output exceeded maxBuffer");
-    // The fast path hands the captured output back directly, so it gets the same ANSI clean-up as job_log.
-    const clean = (text: string) => text.split("\n").map(stripAnsi).join("\n");
     if (result.status !== "completed") {
-      const detail = clean(stderr || stdout).trim() || "git command failed";
+      const detail = (stderr || stdout).trim() || "git command failed";
       throw new BridgeError("GIT_FAILED", detail + (truncated ? "...(truncated)" : ""));
     }
-    return { stdout: clean(stdout), stderr: clean(stderr), ...(truncated ? { truncated: true } : {}) };
+    return { stdout, stderr, ...(truncated ? { truncated: true } : {}) };
   }
 
   private async startProcess(
@@ -582,10 +575,9 @@ export class JobManager {
     };
     this.jobs.set(id, job);
 
-    // Decode stdout & stderr independently so a UTF-8 sequence split across chunks never turns into
-    // replacement characters; the output itself is persisted verbatim.
-    const stdoutDecoder = new StringDecoder("utf8");
-    const stderrDecoder = new StringDecoder("utf8");
+    // Keep separate line and multi-line state per stream. Only sanitized text reaches capture or disk.
+    const stdoutDecoder = new StreamRedactor();
+    const stderrDecoder = new StreamRedactor();
     const appendOutput = (text: string, channel: OutputChannel) => {
       if (!text) return;
       if (capture?.keepOutput) {
@@ -601,7 +593,7 @@ export class JobManager {
       job.logBytes += part.length;
       if (buf.length > room) job.logCapReached = true;
     };
-    const readOutput = (channel: OutputChannel, decoder: StringDecoder, buf: Buffer) => {
+    const readOutput = (channel: OutputChannel, decoder: StreamRedactor, buf: Buffer) => {
       if (job.status !== "running" || capture?.overflow) return;
       if (capture) {
         capture.bytes[channel] += buf.length;
@@ -612,7 +604,7 @@ export class JobManager {
           return;
         }
       }
-      appendOutput(decoder.write(buf), channel);
+      appendOutput(decoder.feed(buf), channel);
     };
     child.stdout!.on("data", (buf: Buffer) => readOutput("stdout", stdoutDecoder, buf));
     child.stderr!.on("data", (buf: Buffer) => readOutput("stderr", stderrDecoder, buf));
@@ -832,13 +824,12 @@ export class JobManager {
       for await (const text of reader) {
         const line = ++result.total_lines;
         if (result.next_line !== null || line < Math.max(1, from - context)) continue;
-        const clean = stripAnsi(text);
-        const entry = { line, text: clean.slice(0, 4096), clipped: clean.length > 4096 };
+        const entry = { line, text: text.slice(0, 4096), clipped: text.length > 4096 };
         if (pattern) {
           batch.push(entry);
           if (batch.length === 128) await matchBatch();
         } else {
-          record(entry, !needle || (insensitive ? clean.toLowerCase() : clean).includes(needle));
+          record(entry, !needle || (insensitive ? text.toLowerCase() : text).includes(needle));
         }
       }
       if (pattern && batch.length) await matchBatch();
@@ -863,7 +854,7 @@ export class JobManager {
       const readTruncated = size > len;
       const buf = Buffer.alloc(len);
       fs.readSync(fd, buf, 0, len, size - len);
-      // job.log is raw output; drop any partial first line when seeking mid-file and ANSI escapes per returned line
+      // Drop any partial first line when seeking mid-file
       let text = buf.toString("utf8");
       if (readTruncated) {
         const nl = text.indexOf("\n");
@@ -872,7 +863,7 @@ export class JobManager {
       const allLines = text.split("\n");
       if (allLines.length > 1 && allLines[allLines.length - 1] === "") allLines.pop();
       const lineTruncated = allLines.length > lines;
-      const slice = (lineTruncated ? allLines.slice(-lines) : allLines).map(stripAnsi);
+      const slice = lineTruncated ? allLines.slice(-lines) : allLines;
       return { text: slice.join("\n").trimEnd(), truncated: readTruncated || lineTruncated };
     } finally {
       fs.closeSync(fd);

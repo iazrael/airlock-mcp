@@ -92,8 +92,7 @@ it("finds middle lines and pages with context", async () => {
   const job = await jobs.start({ root, command: process.execPath, args: ["-e", 'console.log("first\\nError here\\npassword=visible\\nlast")'], wait_seconds: 3 });
   const page = await call("job_log", { job_id: job.job_id, query: "Error", context_lines: 1 });
   expect(page.lines.map((l: any) => l.line)).toEqual([1, 2, 3]);
-  // job output is no longer masked on its way to the log
-  expect(page.lines[2].text).toBe("password=visible");
+  expect(page.lines[2].text).toBe("password=[已打码]");
   expect((await call("job_log", { job_id: job.job_id, from_line: 2, limit: 1 })).next_line).toBe(3);
   expect((await call("job_log", { job_id: "unknown" })).code).toBe("JOB_NOT_FOUND");
 });
@@ -218,6 +217,24 @@ it("starts jobs colour-free by default and lets NO_COLOR / FORCE_COLOR overrides
   };
   expect((await call("job_start", base)).log_tail).toBe("1 0 false");
   expect((await call("job_start", { ...base, env: { NO_COLOR: "0", FORCE_COLOR: "1" } })).log_tail).toBe("0 1 false");
+});
+
+it("redacts job output on both streams before returning or searching logs", async () => {
+  const job = await call("job_start", {
+    command: process.execPath, wait_seconds: 3,
+    args: ["-e", [
+      'console.log("ordinary output")',
+      'console.log("[INFO] password=fixture-prefixed")',
+      'process.stdout.write("\\u001b[31mAPI_TO")',
+      'console.error("-----BEGIN PRIVATE KEY-----\\nfixture-body\\n-----END PRIVATE KEY-----")',
+      'process.stdout.write("KEN=fixture-value\\u001b[0m")',
+    ].join("; ")],
+  });
+  expect(job.log_tail).toContain("ordinary output");
+  expect(job.log_tail).toContain("API_TOKEN=[已打码]");
+  expect(job.log_tail).not.toContain("fixture-");
+  expect((await call("job_status", { job_id: job.job_id })).log_tail).toBe(job.log_tail);
+  expect((await call("job_log", { job_id: job.job_id, query: "fixture-" })).lines).toEqual([]);
 });
 
 it("strips ANSI colour and hyperlink escapes from job_status tails and job_log pages", async () => {

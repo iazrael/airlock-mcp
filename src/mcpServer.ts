@@ -343,7 +343,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("git_push", {
     annotations: annotationsFor("git_push", { readOnlyHint: false, destructiveHint: true }),
     description:
-      "Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled). " +
+      "Job output is redacted for recognized credentials before storage and return. Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled). " +
       "To rewrite history, pass force_with_lease with the full remote SHA verified via git_read remote_head. This can discard commits. " +
       `Allowed branch prefixes: ${pushPrefixList}. If still running after the default 20-second wait (max wait_seconds: ${MAX_WAIT_SECONDS}), returns a job_id for job_status or job_log. Follow that job before retrying.`,
     inputSchema: {
@@ -352,14 +352,14 @@ export function createMcpServer(deps: McpDeps): McpServer {
       cwd: z.string().optional().describe('Workspace-relative directory or worktree path (default "."; e.g. ".worktrees/bot-memory").'),
       force_with_lease: z.string().optional().describe("Rewrite this branch only if its remote tip equals this full SHA from git_read remote_head. Can discard commits."),
       set_upstream: z.boolean().optional().describe("Set upstream tracking reference (-u / --set-upstream; default false)."),
-      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Request job-style output after waiting 0..${MAX_WAIT_SECONDS} seconds. If omitted, wait 20 seconds and return stdout/stderr on fast completion or job_id if still running.`),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Job output is redacted. Request job-style output after waiting 0..${MAX_WAIT_SECONDS} seconds. If omitted, wait 20 seconds and return stdout/stderr on fast completion or job_id if still running.`),
       timeout_seconds: z.number().int().min(1).max(120).optional().describe("Maximum push runtime in seconds, 1..120 (default 60)."),
     },
   }, (a) => wrap(() => deps.jobs.startGitPush(rootFor(a.project), a, a.project)));
 
   server.registerTool("project_check", {
     description:
-      "Run project checks (test, build, lint, or typecheck) in the selected project/cwd using existing npm scripts or a local test runner. " +
+      "Job output is redacted for recognized credentials before storage and return. Run project checks (test, build, lint, or typecheck) in the selected project/cwd using existing npm scripts or a local test runner. " +
       "Sub-scripts of those four declared in package.json also work, e.g. \"test:client\" or \"build:desktop\"; other scripts belong to job_start. " +
       "Pass actions (e.g. [\"typecheck\",\"lint\",\"test\",\"build\"]) to run those npm scripts one after another in a single job that stops at the first failure; log_tail marks each step with [i/n] npm run <script>. " +
       "Test scripts (\"test\" or \"test:<name>\") accept files, which must be existing relative paths inside cwd. With runner=tsx, vitest, jest or mocha, action must be \"test\": files are required and the runner must be installed locally in cwd (tsx runs --test, vitest runs \"run\", jest and mocha take the files directly). " +
@@ -374,7 +374,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       files: z.array(z.string().min(1)).min(1).optional().describe('Only for test scripts ("test" or "test:<name>"): existing file paths relative to cwd, without traversal, option prefixes, or symlinks outside cwd, passed to the npm script after "--". Required with runner.'),
       runner: z.enum(["tsx", "vitest", "jest", "mocha"]).optional().describe('Only with action="test". Use the local tsx --test, vitest run, jest or mocha from node_modules/.bin with files. Omit to run the project\'s npm test script.'),
       tsconfig: z.string().min(1).optional().describe("Only with runner=tsx. Existing TypeScript config file relative to cwd. Omit to use tsx's default config discovery."),
-      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Seconds to wait for completion and log tail (0..${MAX_WAIT_SECONDS}, default 0).`),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Job output is redacted. Seconds to wait for completion and log tail (0..${MAX_WAIT_SECONDS}, default 0).`),
     }),
   }, (a) => wrap(() => {
     if ((a.action === undefined) === (a.actions === undefined)) {
@@ -459,7 +459,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_start", {
     ...(jobStartAnnotations ? { annotations: jobStartAnnotations } : {}),
     description:
-      "Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
+      "Job output is redacted for recognized credentials before storage and return. Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
       "For existing npm test, build, lint, and typecheck scripts, prefer project_check. " +
       "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ, adds NO_COLOR=1, FORCE_COLOR=0 and NPM_CONFIG_UPDATE_NOTIFIER=false, and uses a private per-job HOME (os.homedir() will not locate host CLI installations) and a separate private TMPDIR " +
       "(exception: sanctioned git push keeps real HOME for ssh keys). " +
@@ -475,7 +475,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(256)).optional().describe("Optional extra environment variables for clean-room jobs, values up to 256 characters. Case-insensitive reserved: HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, NODE_OPTIONS, GH_*, GITHUB_*, GIT_*, LD_*, DYLD_*. Privileged gh and git push jobs accept only NO_COLOR, FORCE_COLOR and TZ. Jobs default to NO_COLOR=1 and FORCE_COLOR=0."),
       cwd: z.string().optional().describe('Workspace-relative working directory (default "."; use "_worktrees/<name>" to run inside a worktree).'),
       timeout_seconds: z.number().int().min(1).max(5400).optional().describe("Maximum runtime in seconds, 1..5400 (default 1800)."),
-      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Optional short-blocking wait (0..${MAX_WAIT_SECONDS}s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call.`),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Job output is redacted. Optional short-blocking wait (0..${MAX_WAIT_SECONDS}s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call.`),
       tail_lines: z.number().int().min(1).max(500).optional().describe("When wait_seconds > 0, number of trailing log lines to include, 1..500 (default 120)."),
     },
   }, (a) => wrap(() => {
@@ -498,11 +498,11 @@ export function createMcpServer(deps: McpDeps): McpServer {
   server.registerTool("job_status", {
     annotations: RO,
     description:
-      `Get status, exit code, and log tail (ANSI colour codes removed) for project_check, job_start, or git_push (optional wait_seconds 0..${MAX_WAIT_SECONDS}). Set only_failures=true to search captured logs for likely failures instead of returning the tail. ` +
+      `Job output is redacted for recognized credentials before storage and return. Get status, exit code, and log tail (ANSI colour codes removed) for project_check, job_start, or git_push (optional wait_seconds 0..${MAX_WAIT_SECONDS}). Set only_failures=true to search captured logs for likely failures instead of returning the tail. ` +
       "If log_tail_truncated is true, use job_log with the same job_id to search the captured output. log_cap_reached means capture stopped at 32MiB.",
     inputSchema: {
       job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
-      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Seconds to block waiting for completion, 0..${MAX_WAIT_SECONDS} (default 0; resolves early when the job ends).`),
+      wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Job output is redacted. Seconds to block waiting for completion, 0..${MAX_WAIT_SECONDS} (default 0; resolves early when the job ends).`),
       only_failures: z.boolean().optional().describe("Search captured logs for common failure markers, returning the first tail_lines matches in log_tail. Heuristic, check exit_code."),
       tail_lines: z.number().int().min(1).max(500).optional().describe("Number of trailing log lines to return, 1..500 (default 120)."),
     },
@@ -510,10 +510,10 @@ export function createMcpServer(deps: McpDeps): McpServer {
 
   server.registerTool("job_log", {
     annotations: RO,
-    description: "Search project_check, job_start, or git_push logs (ANSI colour codes removed). Use is_regex for a regex and case_sensitive to control case matching. Omit query to browse. Pass next_line as from_line with the same filters to continue.",
+    description: "Job output is redacted for recognized credentials before storage and return. Search project_check, job_start, or git_push logs (ANSI colour codes removed). Use is_regex for a regex and case_sensitive to control case matching. Omit query to browse. Pass next_line as from_line with the same filters to continue.",
     inputSchema: {
       job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
-      query: z.string().min(1).max(256).optional().describe("Literal substring or JavaScript regex pattern."),
+      query: z.string().min(1).max(256).optional().describe("Search redacted logs. Literal substring or JavaScript regex pattern."),
       is_regex: z.boolean().optional().describe("Match a regex against the first 4096 characters of each line."),
       case_sensitive: z.boolean().optional().describe("Case-sensitive match (default true)."),
       context_lines: z.number().int().min(0).max(20).optional().describe("Lines before and after each match."),
