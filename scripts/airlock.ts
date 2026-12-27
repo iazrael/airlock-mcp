@@ -319,10 +319,13 @@ export async function runCli(
     }
     for (const e of entries) {
       const kind = typeof e.event === "string" ? e.event : String(e.method ?? "-");
+      const src = e.src && typeof e.src === "object" ? (e.src as Record<string, unknown>) : undefined;
+      const srcStr = src ? [src.ip, src.country, src.ray].filter((v) => typeof v === "string" && v).join("/") : "";
       const extra = [
         e.grantId ? `grant=${String(e.grantId).slice(0, 12)}` : "",
         e.tool ? `tool=${e.tool}` : "",
         e.project ? `project=${e.project}` : "",
+        srcStr ? `src=${srcStr}` : "",
         e.mode ? `mode=${e.mode}` : "",
         e.verifiedBy ? `verifiedBy=${e.verifiedBy}` : "",
         e.reason ? `reason=${e.reason}` : "",

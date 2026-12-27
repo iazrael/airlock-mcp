@@ -1664,14 +1664,26 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       }
 
       // audit log: DCR client_name, rpc methods, tool + project of tools/call;
-      // JSON-RPC batch array must also be audited per-message (no audit-free channel)
+      // JSON-RPC batch array must also be audited per-message (no audit-free channel);
+      // CF 透传头随请求记入 src 字段，无 CF 头的直连请求不记 src
+      const cfRes = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${tok.access_token}`, "mcp-session-id": sid,
+          "CF-Connecting-IP": "203.0.113.7", "CF-IPCountry": "SG", "CF-Ray": "8f0a1b2c3d4e5f67-SIN",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "list_projects", arguments: {} } }),
+      });
+      expect(cfRes.status, "CF-headered request should be accepted").toBe(200);
       const batchRes = await rpc([{ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "list_projects", arguments: {} } }], sid);
       expect(batchRes.status, "batch request should be accepted").toBe(200);
       await new Promise<void>((r) => setTimeout(r, 50)); // appendFile is async
       const audit = fs.readFileSync(path.join(tmp, "e2e", "audit.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-      expect(audit.some((l) => l.client === "Gemini" && l.method === "initialize")).toBe(true);
+      expect(audit.some((l) => l.client === "Gemini" && l.method === "initialize" && !l.src)).toBe(true);
       expect(audit.some((l) => l.method === "tools/call" && l.tool === "read_files" && l.project === "default")).toBe(true);
       expect(audit.some((l) => l.method === "tools/call" && l.tool === "list_projects")).toBe(true);
+      expect(audit.some((l) => l.method === "tools/call" && l.tool === "list_projects" && l.src?.ip === "203.0.113.7" && l.src?.country === "SG" && l.src?.ray === "8f0a1b2c3d4e5f67-SIN")).toBe(true);
 
       // enableJsonResponse: POST /mcp returns direct application/json instead of chunked SSE
       expect(init.headers.get("content-type")).toContain("application/json");
@@ -2395,6 +2407,18 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       const sidA = await initMcp(refA.access_token);
       const sidB = await initMcp(tokB.access_token);
 
+      // 带 CF 透传头的调用落入审计，供 CLI 人类可读输出的 src 渲染断言使用
+      const cfCall = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${refA.access_token}`, "mcp-session-id": sidA,
+          "CF-Connecting-IP": "198.51.100.9", "CF-IPCountry": "US", "CF-Ray": "9a1b2c3d4e5f6071-SJC",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "list_projects", arguments: {} } }),
+      });
+      expect(cfCall.status).toBe(200);
+
       // 打开 A 的 SSE 长连接（GET /mcp），验证撤销后会立即断开
       const sseRes = await fetch(o + P + "/mcp", {
         method: "GET",
@@ -2482,6 +2506,12 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       expect(entries.some((e) => e.event === "oauth.token_refreshed" && e.grantId === grantAId)).toBe(true);
       expect(entries.some((e) => e.event === "oauth.grant_revoked" && e.grantId === grantAId && e.closedSessions === 1)).toBe(true);
       expect(entries.some((e) => e.method === "initialize" && e.grantId === grantAId)).toBe(true);
+      expect(entries.some((e) => e.method === "tools/call" && e.src?.ip === "198.51.100.9")).toBe(true);
+
+      // 人类可读输出也渲染访问来源（ip/country/ray）
+      const auditHuman = await execCli(["audit", "--grant", grantAId]);
+      expect(auditHuman.code).toBe(0);
+      expect(auditHuman.stdout).toContain("src=198.51.100.9/US/9a1b2c3d4e5f6071-SJC");
 
       const byClientId = await execCli(["audit", "--client", reg.client_id.slice(0, 8), "--json"]);
       expect(byClientId.code).toBe(0);

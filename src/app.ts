@@ -107,6 +107,19 @@ function readAuditEntries(auditLogPath: string, opts: { grant?: string; client?:
   return out.reverse();
 }
 
+// 访问来源：Cloudflare Tunnel 透传的 CF 头，仅经隧道访问的请求才有；
+// 请求头可被直连方伪造，只作来源线索，不作身份依据
+const requestSource = (req: http.IncomingMessage): Record<string, string> | undefined => {
+  const src: Record<string, string> = {};
+  const cfIp = req.headers["cf-connecting-ip"];
+  const cfCountry = req.headers["cf-ipcountry"];
+  const cfRay = req.headers["cf-ray"];
+  if (typeof cfIp === "string") src.ip = cfIp.slice(0, 200);
+  if (typeof cfCountry === "string") src.country = cfCountry.slice(0, 200);
+  if (typeof cfRay === "string") src.ray = cfRay.slice(0, 200);
+  return Object.keys(src).length > 0 ? src : undefined;
+};
+
 export function createBridge(cfg: BridgeConfig) {
   if (!/^[A-Za-z0-9_-]{32,}$/.test(cfg.pathSecret)) throw new Error("pathSecret must be >=32 chars of [A-Za-z0-9_-]");
   const root = fs.realpathSync.native(cfg.workspaceRoot);
@@ -124,7 +137,8 @@ export function createBridge(cfg: BridgeConfig) {
   fs.chmodSync(cfg.dataDir, 0o700);
 
   // 审计日志（JSONL）：记录 MCP 调用与 OAuth 生命周期事件；
-  // 字符串字段截 200 字符，客户端可控值经 JSON.stringify 转义，绝不记录 token / secret / code
+  // 字符串字段截 200 字符，客户端可控值经 JSON.stringify 转义，绝不记录 token / secret / code；
+  // MCP 调用行附带 src（CF 透传的访问来源，见 requestSource）
   const auditLogPath = path.join(cfg.dataDir, "audit.log");
   const appendAudit = (entry: Record<string, unknown>) => {
     const line = JSON.stringify({ ts: new Date(now()).toISOString(), ...entry });
@@ -181,7 +195,7 @@ export function createBridge(cfg: BridgeConfig) {
     onAudit: writeOAuthAudit,
   });
 
-  const writeAudit = (clientId: string, method: string, opts: { grantId?: string; sessionId?: string; tool?: string; project?: string }) => {
+  const writeAudit = (clientId: string, method: string, opts: { grantId?: string; sessionId?: string; tool?: string; project?: string; src?: Record<string, string> }) => {
     appendAudit({
       clientId: clientId.slice(0, 200),
       client: oauth.clientLabel(clientId).slice(0, 200),
@@ -190,16 +204,17 @@ export function createBridge(cfg: BridgeConfig) {
       method,
       ...(opts.tool ? { tool: opts.tool } : {}),
       ...(opts.project ? { project: opts.project } : {}),
+      ...(opts.src ? { src: opts.src } : {}),
     });
   };
-  const auditRpc = (clientId: string, grantId: string | undefined, sessionId: string | undefined, msg: Record<string, unknown>) => {
+  const auditRpc = (clientId: string, grantId: string | undefined, sessionId: string | undefined, msg: Record<string, unknown>, src?: Record<string, string>) => {
     const method = msg.method;
     if (typeof method !== "string") return;
     const p = typeof msg.params === "object" && msg.params !== null ? (msg.params as Record<string, unknown>) : {};
     const tool = method === "tools/call" && typeof p.name === "string" ? p.name.slice(0, 200) : undefined;
     const args = typeof p.arguments === "object" && p.arguments !== null ? (p.arguments as Record<string, unknown>) : {};
     const project = typeof args.project === "string" ? args.project.slice(0, 200) : undefined;
-    writeAudit(clientId, method.slice(0, 200), { grantId, sessionId, tool, project });
+    writeAudit(clientId, method.slice(0, 200), { grantId, sessionId, tool, project, src });
   };
   const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
   const autoApproveTools = [...validateAutoApproveTools(cfg.autoApproveTools)];
@@ -317,12 +332,13 @@ export function createBridge(cfg: BridgeConfig) {
         return rpcError(res, 400, "Invalid JSON body");
       }
       // 单对象与 JSON-RPC batch 数组都审：数组逐条记，防整批绕过审计
+      const src = requestSource(req);
       if (Array.isArray(body)) {
         for (const m of body) {
-          if (typeof m === "object" && m !== null) auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, m as Record<string, unknown>);
+          if (typeof m === "object" && m !== null) auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, m as Record<string, unknown>, src);
         }
       } else if (typeof body === "object" && body !== null) {
-        auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, body as Record<string, unknown>);
+        auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, body as Record<string, unknown>, src);
       }
       if (entry) {
         entry.inFlight++;
