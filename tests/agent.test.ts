@@ -186,10 +186,24 @@ it("passes extra environment variables into jobs except the ones the clean room 
   expect(custom.log_tail).toContain("/tmp/test.db ");
   expect(custom.log_tail).toContain("/job-homes/mcp-job-");
   expect(custom.log_tail).not.toContain(os.homedir());
-  // identity/home/path, git's own knobs, node startup options and loader injection stay off limits
-  for (const key of ["HOME", "PATH", "TMPDIR", "USER", "SHELL", "GH_TOKEN", "GIT_CONFIG_COUNT", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD"]) {
+  // identity/home/path, GitHub/git knobs, node startup options and loader injection stay off limits (case-insensitively)
+  for (const key of ["HOME", "home", "PATH", "TMPDIR", "USER", "SHELL", "GH_TOKEN", "GH_PAGER", "gh_host", "GITHUB_API_URL", "GIT_CONFIG_COUNT", "git_dir", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "ld_preload"]) {
     expect((await call("job_start", { ...base, env: { [key]: "x" } })).code, key).toBe("ENV_NOT_ALLOWED");
   }
+  // privileged gh and git push jobs reject arbitrary env (e.g. PAGER, HTTPS_PROXY, SSH_ASKPASS) so GH_TOKEN / host HOME stay sealed
+  const prevGhToken = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = "ghp_" + "T".repeat(30);
+  try {
+    for (const key of ["PAGER", "HTTPS_PROXY", "https_proxy", "DATABASE_PATH"]) {
+      expect((await call("job_start", { command: "gh", args: ["pr", "list"], env: { [key]: "x" } })).code, key).toBe("ENV_NOT_ALLOWED");
+    }
+  } finally {
+    if (prevGhToken === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = prevGhToken;
+  }
+  expect((await call("job_start", { command: "git", args: ["push", "origin", "feat/x"], env: { SSH_ASKPASS: "/tmp/x" } })).code).toBe("ENV_NOT_ALLOWED");
+  // direct JobManager callers get the same key-shape check as the MCP schema
+  await expect(jobs.start({ root, command: process.execPath, args: ["-e", ""], env: { "BAD-KEY": "x" } })).rejects.toThrow(/ENV_NOT_ALLOWED/);
   // malformed names and oversized values both fail the schema before any job starts
   for (const env of [{ "BAD-KEY": "x" }, { X: "x".repeat(257) }]) {
     const res = await client.callTool({ name: "job_start", arguments: { project: "default", command: "node", args: ["-e", ""], env } });
@@ -449,13 +463,14 @@ it("keeps the session usable after search errors and finds literal colons", asyn
 }, 10_000);
 
 it("finds early failures beyond the tail and enforces 55-second wait_seconds cap", async () => {
-  const job = await call("job_start", { command: "node", args: ["-e", "console.log('✖ failed test'); console.log('noise\\n'.repeat(300))"], wait_seconds: 30 });
+  const job = await call("job_start", { command: "node", args: ["-e", "console.log('\\u001b[31m✖ failed test\\u001b[39m'); console.log('noise\\n'.repeat(300))"], wait_seconds: 30 });
   const status = await call("job_status", { job_id: job.job_id, wait_seconds: 30, only_failures: true });
   expect(status.log_tail).toBe("✖ failed test");
   expect((await call("job_status", { job_id: job.job_id })).log_tail).toContain("noise");
 
-  // Schema rejects wait_seconds > 55 across job_start, job_status, and git_push
+  // Schema rejects wait_seconds > 55 across project_check, job_start, job_status, and git_push
   for (const [tool, args] of [
+    ["project_check", { project: "default", action: "test", wait_seconds: 56 }],
     ["job_start", { project: "default", command: "node", args: ["-e", ""], wait_seconds: 56 }],
     ["job_status", { job_id: job.job_id, wait_seconds: 56 }],
     ["git_push", { project: "default", branch: "feat/x", wait_seconds: 56 }],

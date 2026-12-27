@@ -38,15 +38,19 @@ const BLOCKED_BINARIES = new Set([
 const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
 // gh carries the account's GitHub privileges; only the PR flow and inline issue comments are sanctioned
 const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks", "edit"]);
-// job_start.env may pass anything except what the clean room owns or what decides which code runs:
-// identity/home/path variables, the injected gh token, git's own knobs (GIT_* bypasses the blocked
-// -c/config surface), node's startup options and dynamic-loader injection.
-// Threat model: this list only blocks code injection and clean-room ownership from a single env key.
-// Interpreter path knobs (NODE_PATH, PYTHONPATH, ...) need a malicious file on disk first, which
-// job_start already allows by design; npm_config_* equals CLI flags npm scripts may pass anyway.
-const RESERVED_ENV_KEYS = new Set(["HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN", "NODE_OPTIONS"]);
-const RESERVED_ENV_PREFIXES = ["GIT_", "LD_", "DYLD_"];
-const isReservedEnvKey = (key: string) => RESERVED_ENV_KEYS.has(key) || RESERVED_ENV_PREFIXES.some((p) => key.startsWith(p));
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// job_start.env may pass anything to ordinary clean-room jobs except what the clean room owns or what
+// decides which code runs: identity/home/path variables, GitHub CLI knobs, git's own knobs (GIT_* bypasses
+// the blocked -c/config surface), node's startup options and dynamic-loader injection (matched case-insensitively).
+// Privileged jobs (gh with injected GH_TOKEN, or sanctioned git push with real host HOME) accept only
+// display/timezone overrides so PAGER, HTTPS_PROXY, SSH_ASKPASS or OPENSSL_CONF cannot leak host secrets.
+const RESERVED_ENV_KEYS = new Set(["HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "NODE_OPTIONS"]);
+const RESERVED_ENV_PREFIXES = ["GH_", "GITHUB_", "GIT_", "LD_", "DYLD_"];
+const PRIVILEGED_JOB_ENV_KEYS = new Set(["NO_COLOR", "FORCE_COLOR", "TZ"]);
+const isReservedEnvKey = (key: string) => {
+  const upper = key.toUpperCase();
+  return RESERVED_ENV_KEYS.has(upper) || RESERVED_ENV_PREFIXES.some((p) => upper.startsWith(p));
+};
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
@@ -480,11 +484,20 @@ export class JobManager {
   ) {
     const args = input.args ?? [];
     for (const [key, value] of Object.entries(input.env ?? {})) {
+      if (!ENV_KEY_RE.test(key)) {
+        throw new BridgeError("ENV_NOT_ALLOWED", `${key}: job environment variable names must match [A-Za-z_][A-Za-z0-9_]*`);
+      }
       if (typeof value !== "string" || value.length > 256 || value.includes("\0")) {
         throw new BridgeError("ENV_NOT_ALLOWED", `${key}: job environment values must be strings up to 256 characters`);
       }
+      if ((policy.gh || policy.keepHome) && !PRIVILEGED_JOB_ENV_KEYS.has(key)) {
+        throw new BridgeError(
+          "ENV_NOT_ALLOWED",
+          `${key} is not allowed for gh or git push jobs (privileged jobs carrying GH_TOKEN or host HOME accept only NO_COLOR, FORCE_COLOR and TZ)`,
+        );
+      }
       if (isReservedEnvKey(key)) {
-        throw new BridgeError("ENV_NOT_ALLOWED", `${key} is reserved for the clean room (reserved: HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, GH_TOKEN, GITHUB_TOKEN, GIT_*, NODE_OPTIONS, LD_*, DYLD_*)`);
+        throw new BridgeError("ENV_NOT_ALLOWED", `${key} is reserved for the clean room (reserved: HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, NODE_OPTIONS, GH_*, GITHUB_*, GIT_*, LD_*, DYLD_*)`);
       }
     }
     const running = [...this.jobs.values()].filter((j) => j.status === "running").length;

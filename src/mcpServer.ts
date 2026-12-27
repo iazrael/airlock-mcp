@@ -302,7 +302,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     description:
       "Read-only git inspection on any directory or worktree inside the selected project (e.g. main repo, '.worktrees/foo', '_worktrees/bar'). " +
       "Supports status, diff (including check=true for git diff --check whitespace/conflict checks), log (paths filter it to commits touching those files; stat_only adds per-commit file stats), show (a commit's patch, limited to paths when given), worktree_list, and remote_head (queries origin). " +
-      "Each action accepts only the parameters it uses (status/diff/log/show: paths; diff: ref, staged, stat_only, check; log: ref, limit, stat_only; show: ref, stat_only; remote_head: branch) and rejects the rest with GIT_BLOCKED instead of ignoring it. " +
+      "Each action accepts only the parameters it uses (status/diff/log/show: paths; diff: ref, staged, stat_only, check; log: ref, limit, stat_only; show: ref, stat_only; remote_head: branch) and rejects the rest with GIT_BLOCKED instead of ignoring it (omit unused optional parameters). " +
       "Hooks are disabled, patches are returned verbatim, and output is capped at 200KiB. " +
       "Prefer this over job_start for read-only git commands.",
     inputSchema: {
@@ -326,7 +326,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
       `Supports worktree_add, worktree_remove, add, commit, fetch (origin only, main/master or allowed development branches), branch_delete (safe -d only on allowed prefixes: ${pushPrefixList}; never main/master), and rebase (whitelisted branches only onto main/master/origin or allowed branches; use rebase_op="start"|"continue"|"abort"). ` +
       "For add, pass \".\" or subdirectories (e.g. \"src/\") in paths to stage every changed, deleted or new file beneath them in one entry, or update_tracked=true without paths to stage only tracked changes under cwd. Every file that would be staged is checked against protected paths (secret files such as .env, .ssh, *.pem, *.key, plus .git; templates like .env.example are fine) first and the whole call is refused if any matches. " +
-      "Each action accepts only the parameters it uses and rejects the rest with GIT_BLOCKED instead of ignoring it. No push/remote/pull/config (use git_push for sanctioned git push).",
+      "Each action accepts only the parameters it uses and rejects the rest with GIT_BLOCKED instead of ignoring it (omit unused optional parameters). No push/remote/pull/config (use git_push for sanctioned git push).",
     inputSchema: {
       ...projectParam,
       action: z.enum(["worktree_add", "worktree_remove", "add", "commit", "fetch", "branch_delete", "rebase"]).describe("Write git operation to run."),
@@ -463,7 +463,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "For existing npm test, build, lint, and typecheck scripts, prefer project_check. " +
       "Clean-room env keeps only PATH/HOME/USER/LANG/LC_ALL/TZ, adds NO_COLOR=1, FORCE_COLOR=0 and NPM_CONFIG_UPDATE_NOTIFIER=false, and uses a private per-job HOME (os.homedir() will not locate host CLI installations) and a separate private TMPDIR " +
       "(exception: sanctioned git push keeps real HOME for ssh keys). " +
-      "env may add any variable except HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, GH_TOKEN, GITHUB_TOKEN, GIT_*, NODE_OPTIONS, LD_* and DYLD_*. " +
+      "env may add any variable for clean-room jobs except case-insensitive reserved keys/prefixes (HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, NODE_OPTIONS, GH_*, GITHUB_*, GIT_*, LD_*, DYLD_*); privileged gh and git push jobs accept only NO_COLOR, FORCE_COLOR and TZ. " +
       `git blocks remote/fetch/pull/config/-c and global flags before the subcommand (use cwd instead); for push, prefer git_push (only "push origin <prefix>/<name>" is allowed; prefixes: ${pushPrefixList}). ` +
       'gh allows only "pr create/view/list/diff/checks/edit" and "issue comment" (GH_TOKEN injected from bridge .env; pr edit accepts optional PR number then inline --title/--body only, pr create and issue comment block -F/-T/--template/--attach/--body-file/--recover; issue comment takes an issue number or URL then inline --body only). ' +
       'For PRs, use command="gh" with args=["pr","view","123","--repo","owner/repo"] to avoid client URL restrictions. ' +
@@ -472,7 +472,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       ...projectParam,
       command: z.string().describe('Executable name or path (no shell syntax, e.g. "npm", "npx", "node", "git", "gh").'),
       args: z.array(z.string()).optional().describe('Argument array passed directly to the executable (default []).'),
-      env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(256)).optional().describe("Optional extra environment variables for the job, values up to 256 characters. Rejected as reserved: HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, GH_TOKEN, GITHUB_TOKEN, GIT_*, NODE_OPTIONS, LD_*, DYLD_*. Jobs default to NO_COLOR=1 and FORCE_COLOR=0."),
+      env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(256)).optional().describe("Optional extra environment variables for clean-room jobs, values up to 256 characters. Case-insensitive reserved: HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, NODE_OPTIONS, GH_*, GITHUB_*, GIT_*, LD_*, DYLD_*. Privileged gh and git push jobs accept only NO_COLOR, FORCE_COLOR and TZ. Jobs default to NO_COLOR=1 and FORCE_COLOR=0."),
       cwd: z.string().optional().describe('Workspace-relative working directory (default "."; use "_worktrees/<name>" to run inside a worktree).'),
       timeout_seconds: z.number().int().min(1).max(5400).optional().describe("Maximum runtime in seconds, 1..5400 (default 1800)."),
       wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Optional short-blocking wait (0..${MAX_WAIT_SECONDS}s, default 0). If >0, waits up to wait_seconds for completion and returns full status + log_tail in one call.`),

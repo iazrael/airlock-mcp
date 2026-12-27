@@ -371,21 +371,48 @@ function rejectUnusedParams(input: object, used: readonly string[], action: stri
   }
 }
 
+function ceilingEnvFor(realRoot: string): Record<string, string> {
+  const ceiling = path.dirname(realRoot);
+  return ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
+}
+
+function literalPathEnv(rels: readonly string[]): Record<string, string> {
+  return rels.length ? { GIT_LITERAL_PATHSPECS: "1" } : {};
+}
+
 /**
  * Everything `git add` would stage under the given pathspecs: modified (incl. mode-only and
- * intent-to-add), deleted, untracked and unmerged entries, as plain paths relative to cwd.
- * No `-u`: it turns the `-m` output into stage lines ("<mode> <hash> <stage>\t<path>"), which would
- * sneak a tracked, modified *.pem past the path guard as one nonsense "file name".
+ * intent-to-add), deleted, optionally untracked, and unmerged entries, as plain paths relative to cwd.
+ * `-u` is queried separately and stripped to its tab-delimited path column because combining `-u`
+ * with `-m` turns modified output into stage lines ("<mode> <hash> <stage>\t<path>").
  */
-async function filesGitWouldStage(cwd: string, pathspecs: string[]): Promise<string[]> {
+async function filesGitWouldStage(
+  cwd: string,
+  pathspecs: string[],
+  opts: { includeUntracked: boolean; extraEnv?: Record<string, string> },
+): Promise<string[]> {
+  const runOpts = { cwd, env: cleanGitEnv(opts.extraEnv), maxBuffer: MAX_GIT_BUFFER_BYTES };
+  const listArgs = [
+    "-c", "core.hooksPath=/dev/null", "ls-files", "-m", "-d",
+    ...(opts.includeUntracked ? ["-o", "--exclude-standard"] : []), "-z", "--", ...pathspecs,
+  ];
+  const unmergedArgs = ["-c", "core.hooksPath=/dev/null", "ls-files", "-u", "-z", "--", ...pathspecs];
   try {
-    const { stdout } = await run("git", ["ls-files", "-m", "-d", "-o", "--exclude-standard", "-z", "--", ...pathspecs], {
-      cwd, env: cleanGitEnv(), maxBuffer: MAX_GIT_BUFFER_BYTES,
-    });
-    return stdout.split("\0").filter(Boolean);
+    const [{ stdout }, { stdout: unmergedOut }] = await Promise.all([
+      run("git", listArgs, runOpts),
+      run("git", unmergedArgs, runOpts),
+    ]);
+    const files = new Set<string>(stdout.split("\0").filter(Boolean));
+    for (const entry of unmergedOut.split("\0")) {
+      if (!entry) continue;
+      const tab = entry.indexOf("\t");
+      files.add(tab >= 0 ? entry.slice(tab + 1) : entry);
+    }
+    return [...files];
   } catch (e) {
     if (e instanceof BridgeError) throw e;
-    throw new BridgeError("GIT_FAILED", `could not list the files to stage: ${(e as NodeJS.ErrnoException).code ?? "git failed"}`);
+    const err = e as { stdout?: string; stderr?: string; message?: string };
+    throw new BridgeError("GIT_FAILED", `could not list the files to stage: ${formatGitErrorDetail(err.stderr || err.stdout || err.message || "")}`);
   }
 }
 
@@ -446,11 +473,12 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
       return git(cwd, ["worktree", "list"]);
     case "status": {
       const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
-      return git(cwd, ["status", "--short", "--branch", ...(rels.length ? ["--", ...rels] : [])]);
+      return git(cwd, ["status", "--short", "--branch", ...(rels.length ? ["--", ...rels] : [])], literalPathEnv(rels));
     }
     case "diff": {
       if (input.check && input.stat_only) throw new BridgeError("GIT_BLOCKED", "choose check or stat_only");
       const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
+      const pathEnv = literalPathEnv(rels);
       const args = ["diff"];
       if (input.check) args.push("--check");
       if (input.staged) args.push("--cached");
@@ -461,7 +489,7 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
         try {
           const { stdout, stderr } = await run("git", ["-c", "core.hooksPath=/dev/null", ...args], {
             cwd,
-            env: cleanGitEnv(),
+            env: cleanGitEnv(pathEnv),
             maxBuffer: MAX_GIT_BUFFER_BYTES,
           });
           return { ok: true, ...formatGitOutput(stdout, stderr) };
@@ -473,12 +501,12 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
           throw new BridgeError("GIT_FAILED", formatGitErrorDetail(err.stderr || err.stdout || err.message));
         }
       }
-      return git(cwd, args);
+      return git(cwd, args, pathEnv);
     }
     case "log": {
       const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
       const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
-      return git(cwd, ["log", "--oneline", ...(input.stat_only ? ["--stat"] : []), "-n", String(limit), ...(input.ref ? [input.ref] : []), ...(rels.length ? ["--", ...rels] : [])]);
+      return git(cwd, ["log", "--oneline", ...(input.stat_only ? ["--stat"] : []), "-n", String(limit), ...(input.ref ? [input.ref] : []), ...(rels.length ? ["--", ...rels] : [])], literalPathEnv(rels));
     }
     case "show": {
       const args = ["show", "--stat"];
@@ -486,7 +514,7 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
       args.push(input.ref || "HEAD");
       const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
       if (rels.length) args.push("--", ...rels);
-      return git(cwd, args);
+      return git(cwd, args, literalPathEnv(rels));
     }
   }
 }
@@ -535,12 +563,10 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
     }
     case "add": {
       const dir = resolveExistingDir(root, input.cwd, true);
+      const env = { ...ceilingEnvFor(realRoot), GIT_LITERAL_PATHSPECS: "1" };
       if (input.update_tracked) {
         if (input.paths !== undefined) throw new BridgeError("GIT_BLOCKED", "choose paths or update_tracked");
-        const env = { GIT_CEILING_DIRECTORIES: path.dirname(realRoot), GIT_LITERAL_PATHSPECS: "1" };
-        const { stdout } = await run("git", ["-c", "core.hooksPath=/dev/null", "ls-files", "-m", "-z", "--", "."],
-          { cwd: dir, env: cleanGitEnv(env), maxBuffer: MAX_GIT_BUFFER_BYTES });
-        const paths = stdout.split("\0").filter(Boolean);
+        const paths = await filesGitWouldStage(dir, ["."], { includeUntracked: false, extraEnv: env });
         for (const file of paths) resolveSafe(dir, file, { write: true });
         if (!paths.length) return formatGitOutput("", "");
         return git(dir, ["add", "-u", "--", ...paths], env);
@@ -548,9 +574,11 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
       const rels = resolveTargetPaths(dir, input.paths, { write: true, allowRootDot: true });
       if (rels.length === 0) throw new BridgeError("GIT_BLOCKED", "paths required for add");
       // "." and directory pathspecs are fine, but every file they would stage goes through the path guard
-      // first, so a .env or *.pem can never be swept into the index. Same rule as update_tracked above.
-      for (const file of await filesGitWouldStage(dir, rels)) resolveSafe(dir, file, { write: true });
-      return git(dir, ["add", "--", ...rels]);
+      // first (modified, deleted, untracked and unmerged), so a .env or *.pem can never be swept into the index.
+      for (const file of await filesGitWouldStage(dir, rels, { includeUntracked: true, extraEnv: env })) {
+        resolveSafe(dir, file, { write: true });
+      }
+      return git(dir, ["add", "--", ...rels], env);
     }
     case "commit": {
       const dir = resolveExistingDir(root, input.cwd, true);

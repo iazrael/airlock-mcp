@@ -1162,6 +1162,17 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
     fs.rmSync(path.join(dirRepo, "id_rsa_deploy"));
     await expect(gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] })).rejects.toThrow(/PATH_FORBIDDEN/);
     g("checkout", "--", "id_rsa_deploy");
+    // an unmerged secret entry in the index (stages 1/2/3, matching disk stat so ls-files -m/-d/-o is empty) is caught via ls-files -u
+    const blob = execFileSync("git", ["rev-parse", "HEAD:id_rsa_deploy"], { cwd: dirRepo, encoding: "utf8" }).trim();
+    execFileSync("git", ["update-index", "--index-info"], {
+      cwd: dirRepo,
+      input: `0 0000000000000000000000000000000000000000\tid_rsa_deploy\n100644 ${blob} 1\tid_rsa_deploy\n100644 ${blob} 2\tid_rsa_deploy\n`,
+    });
+    await expect(gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] })).rejects.toThrow(/PATH_FORBIDDEN/);
+    await expect(gitWrite(dirRepo, { action: "add", cwd: ".", update_tracked: true })).rejects.toThrow(/PATH_FORBIDDEN/);
+    g("reset", "-q", "HEAD", "--", "id_rsa_deploy");
+    // glob-shaped explicit paths in git_read stay literal instead of matching tracked secret files
+    expect((await gitRead(dirRepo, { action: "show", paths: ["id_rs[a]_deploy"] })).stdout).toBe("");
     await gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] });
     const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: dirRepo, encoding: "utf8" }).trim().split("\n").sort();
     expect(staged).toEqual(["a.txt", "src/deep/another.ts", "src/new.ts"]);
@@ -1449,7 +1460,9 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["job_start", "os.homedir()"],
         ["job_start", "1..55"],
         ["job_start", "NO_COLOR=1"],
+        ["job_start", "GH_*"],
         ["job_start", "GIT_*"],
+        ["job_start", "privileged gh and git push"],
         ["search_text", "300 characters"],
         ["job_status", "only_failures"],
         ["job_status", "0..55"],

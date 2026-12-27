@@ -92,7 +92,7 @@
 
 ## 传入任务环境变量和删除单个文件
 
-`job_start.env` 可以给任务传任意环境变量，值最长 256 字符。保留键传了直接拒绝（`ENV_NOT_ALLOWED`）：`HOME`、`USER`、`LOGNAME`、`SHELL`、`PATH`、`TMPDIR`、`GH_TOKEN`、`GITHUB_TOKEN`、`GIT_*`、`NODE_OPTIONS`、`LD_*`、`DYLD_*`。不传时默认 `NO_COLOR=1`、`FORCE_COLOR=0`，另固定注入 `NPM_CONFIG_UPDATE_NOTIFIER=false`。`tail_lines` 要和大于 0 的 `wait_seconds` 一起传，单独传会报 `INVALID_JOB_OPTIONS`。
+`job_start.env` 可以给普通净室任务传自定义环境变量，值最长 256 字符。保留键/前缀（大小写不敏感）传了直接拒绝（`ENV_NOT_ALLOWED`）：`HOME`、`USER`、`LOGNAME`、`SHELL`、`PATH`、`TMPDIR`、`NODE_OPTIONS`、`GH_*`、`GITHUB_*`、`GIT_*`、`LD_*`、`DYLD_*`；携带 `GH_TOKEN` 或真实 `HOME` 的 `gh` 与受控 `git push` 任务仅接受 `NO_COLOR`、`FORCE_COLOR`、`TZ`。不传时默认 `NO_COLOR=1`、`FORCE_COLOR=0`，另固定注入 `NPM_CONFIG_UPDATE_NOTIFIER=false`。`tail_lines` 要和大于 0 的 `wait_seconds` 一起传，单独传会报 `INVALID_JOB_OPTIONS`。
 
 `delete_file` 先备份再删除单个不超过 5 MiB 的普通文件，返回 `backup_path`。可以传小写 `expected_sha256`，在删除前核对文件内容。
 
