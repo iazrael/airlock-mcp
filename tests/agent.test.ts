@@ -55,16 +55,13 @@ it("returns source verbatim in reads, searches, previews and patches", async () 
   expect((await call("search_text", { path: "code.ts", query: "current.tokenUsage" })).matches).toHaveLength(1);
 });
 
-it("keeps package metadata and dependency versions visible while redacting credentials", async () => {
+it("returns package.json verbatim, token-shaped values and all", async () => {
   const token = "ghp_" + "A".repeat(30);
   const manifest = ['{', `  "keywords": ["agent", "${token}"],`, '  "dependencies": {',
     '    "jsonwebtoken": "^9.0.0"', '  },', '  "apiKey": "private-value"', '}'].join("\n");
   fs.writeFileSync(path.join(root, "package.json"), manifest);
   const { content } = (await call("read_files", { files: [{ path: "package.json" }] })).results[0];
-  expect(content).toContain('"keywords": ["agent", "[已打码]"]');
-  expect(content).not.toContain(token);
-  expect(content).toContain('"jsonwebtoken": "^9.0.0"');
-  expect(content).not.toContain("private-value");
+  expect(content).toBe(manifest.split("\n").map((l, i) => `${i + 1}|${l}`).join("\n"));
 });
 
 it("isolates cwd, applies nested ignore rules and reports individual read errors", async () => {
@@ -91,11 +88,12 @@ it("isolates cwd, applies nested ignore rules and reports individual read errors
   expect((await call("create_file", { cwd: ".git", path: "x", content: "bad" })).code).toBe("PATH_FORBIDDEN");
 });
 
-it("finds redacted middle lines and pages with context", async () => {
-  const job = await jobs.start({ root, command: process.execPath, args: ["-e", 'console.log("first\\nError here\\npassword=hidden\\nlast")'], wait_seconds: 3 });
+it("finds middle lines and pages with context", async () => {
+  const job = await jobs.start({ root, command: process.execPath, args: ["-e", 'console.log("first\\nError here\\npassword=visible\\nlast")'], wait_seconds: 3 });
   const page = await call("job_log", { job_id: job.job_id, query: "Error", context_lines: 1 });
   expect(page.lines.map((l: any) => l.line)).toEqual([1, 2, 3]);
-  expect(JSON.stringify(page)).not.toContain("hidden");
+  // job output is no longer masked on its way to the log
+  expect(page.lines[2].text).toBe("password=visible");
   expect((await call("job_log", { job_id: job.job_id, from_line: 2, limit: 1 })).next_line).toBe(3);
   expect((await call("job_log", { job_id: "unknown" })).code).toBe("JOB_NOT_FOUND");
 });
@@ -114,12 +112,12 @@ it("discovers linked worktrees without exposing host paths", async () => {
   expect(trees[1].head).toBe(git("rev-parse", "HEAD").toString().trim());
 });
 
-it("keeps strict config redaction and limits large batches", async () => {
+it("limits large batches and returns config files verbatim", async () => {
   fs.writeFileSync(path.join(root, "strict.yaml"), "tokenUsage = current.tokenUsage");
   fs.writeFileSync(path.join(root, "huge.txt"), "a".repeat(270000));
   const batch = await call("read_files", { files: [{ path: "huge.txt" }, { path: "strict.yaml" }] });
   expect(batch.results[0].code).toBe("OUTPUT_LIMIT");
-  expect(batch.results[1].content).toContain("[已打码]");
+  expect(batch.results[1].content).toBe("1|tokenUsage = current.tokenUsage");
   expect((await call("read_files", { cwd: "missing", files: [{ path: "strict.yaml" }] })).code).toBe("NOT_A_DIR");
 });
 
@@ -166,7 +164,7 @@ it("anchors ordered edits to inclusive line ranges", async () => {
   expect(fs.readFileSync(path.join(root, "range.txt"), "utf8")).toBe("a\r\nb\r\nchanged\r\nlast");
 });
 
-it("filters redacted job logs with a case-insensitive regex", async () => {
+it("filters job logs with a case-insensitive regex", async () => {
   const job = await jobs.start({ root, command: process.execPath, args: ["-e", 'console.log(["FAIL", "ok", "error TS"].join("\\n"))'], wait_seconds: 3 });
   const out = await call("job_log", { job_id: job.job_id, query: "fail|error ts", is_regex: true, case_sensitive: false });
   expect(out.lines.map((line: { line: number }) => line.line)).toEqual([1, 3]);
@@ -177,6 +175,117 @@ it("passes only explicitly allowed environment variables into jobs", async () =>
   const base = { command: process.execPath, args: ["-e", "console.log(process.env.NODE_ENV)"], wait_seconds: 3 };
   expect((await call("job_start", { ...base, env: { NODE_ENV: "test-airlock" } })).log_tail).toBe("test-airlock");
   expect((await call("job_start", { ...base, env: { NODE_OPTIONS: "" } })).code).toBe("ENV_NOT_ALLOWED");
+});
+
+it("passes extra environment variables into jobs except the ones the clean room reserves", async () => {
+  const base = {
+    command: process.execPath, wait_seconds: 3,
+    args: ["-e", 'console.log([process.env.DATABASE_PATH, process.env.HOME].join(" "))'],
+  };
+  const custom = await call("job_start", { ...base, env: { DATABASE_PATH: "/tmp/test.db" } });
+  expect(custom.log_tail).toContain("/tmp/test.db ");
+  expect(custom.log_tail).toContain("/job-homes/mcp-job-");
+  expect(custom.log_tail).not.toContain(os.homedir());
+  // identity/home/path, git's own knobs, node startup options and loader injection stay off limits
+  for (const key of ["HOME", "PATH", "TMPDIR", "USER", "SHELL", "GH_TOKEN", "GIT_CONFIG_COUNT", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD"]) {
+    expect((await call("job_start", { ...base, env: { [key]: "x" } })).code, key).toBe("ENV_NOT_ALLOWED");
+  }
+  // malformed names and oversized values both fail the schema before any job starts
+  for (const env of [{ "BAD-KEY": "x" }, { X: "x".repeat(257) }]) {
+    const res = await client.callTool({ name: "job_start", arguments: { project: "default", command: "node", args: ["-e", ""], env } });
+    expect(res.isError, JSON.stringify(env)).toBe(true);
+  }
+});
+
+it("starts jobs colour-free by default and lets NO_COLOR / FORCE_COLOR overrides win", async () => {
+  const base = {
+    command: process.execPath, wait_seconds: 3,
+    args: ["-e", 'console.log([process.env.NO_COLOR, process.env.FORCE_COLOR, process.env.NPM_CONFIG_UPDATE_NOTIFIER].join(" "))'],
+  };
+  expect((await call("job_start", base)).log_tail).toBe("1 0 false");
+  expect((await call("job_start", { ...base, env: { NO_COLOR: "0", FORCE_COLOR: "1" } })).log_tail).toBe("0 1 false");
+});
+
+it("strips ANSI colour and hyperlink escapes from job_status tails and job_log pages", async () => {
+  const job = await call("job_start", {
+    command: process.execPath, wait_seconds: 3,
+    // second line: an OSC sequence that never terminates stays untouched instead of swallowing the text after it
+    args: ["-e", 'console.log("\\u001b[90mgrey\\u001b[39m \\u001b]8;;https://x\\u001b\\\\link\\u001b]8;;\\u001b\\\\"); console.log("\\u001b]0;unfinished text")'],
+  });
+  expect(job.log_tail).toBe("grey link\n\u001b]0;unfinished text");
+  const page = await call("job_log", { job_id: job.job_id, query: "grey" });
+  expect(page.lines[0].text).toBe("grey link");
+});
+
+it("runs colon-namespaced check scripts such as test:client and keeps other scripts behind job_start", async () => {
+  const cwd = "checks";
+  const dir = path.join(root, cwd);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({
+    scripts: { "test:client": "node print.cjs", build: "node print.cjs", deploy: "node print.cjs", pretest: "node print.cjs" },
+  }));
+  fs.writeFileSync(path.join(dir, "print.cjs"), "console.log(JSON.stringify([process.env.npm_lifecycle_event, ...process.argv.slice(2)]))");
+  fs.writeFileSync(path.join(dir, "a.txt"), "x");
+  // a sub-script of test runs like test itself and takes file arguments
+  const run = await call("project_check", { cwd, action: "test:client", files: ["a.txt"], wait_seconds: 10 });
+  expect(run).toMatchObject({ status: "completed", exit_code: 0 });
+  expect(run.log_tail).toContain(JSON.stringify(["test:client", "./a.txt"]));
+  const chain = await call("project_check", { cwd, actions: ["test:client", "build"], wait_seconds: 10 });
+  expect(chain).toMatchObject({ status: "completed", exit_code: 0 });
+  expect(chain.log_tail).toContain("[2/2] npm run build");
+  // well-formed but not declared
+  expect((await call("project_check", { cwd, action: "test:missing" })).code).toBe("PROJECT_SCRIPT_NOT_FOUND");
+  // declared in package.json but outside the four check namespaces, or malformed: refused up front
+  for (const action of ["deploy", "pretest", "test-client", "test:--flag"]) {
+    const res = await client.callTool({ name: "project_check", arguments: { project: "default", cwd, action } });
+    expect(res.isError, action).toBe(true);
+  }
+}, 20_000);
+
+it("refuses git parameters the chosen action would silently ignore", async () => {
+  const cwd = "ignored-params";
+  const dir = path.join(root, cwd);
+  fs.mkdirSync(dir);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir });
+  git("init", "-q");
+  fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
+  git("add", ".");
+  git("commit", "-qm", "one");
+  fs.writeFileSync(path.join(dir, "b.txt"), "b\n");
+  // a commit that was asked to cover one path must not quietly commit everything staged
+  await call("git_write", { cwd, action: "add", paths: ["."] });
+  expect((await call("git_write", { cwd, action: "commit", message: "x", paths: ["a.txt"] })).code).toBe("GIT_BLOCKED");
+  expect((await call("git_read", { cwd, action: "log", staged: true })).code).toBe("GIT_BLOCKED");
+  expect(git("status", "--short").toString().trim()).toBe("A  b.txt");
+  // ...and the same action without the ignored parameter behaves as before
+  expect((await call("git_read", { cwd, action: "show", paths: ["a.txt"] })).stdout).not.toContain("+b");
+});
+
+it("filters git_read log by paths and stages a subdirectory with one git_write add", async () => {
+  const cwd = "logpaths";
+  const dir = path.join(root, cwd);
+  fs.mkdirSync(dir);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir }).toString().trim();
+  git("init", "-q");
+  for (const name of ["a.txt", "b.txt"]) fs.writeFileSync(path.join(dir, name), name);
+  git("add", "."); git("commit", "-qm", "both");
+  fs.writeFileSync(path.join(dir, "b.txt"), "b2");
+  git("add", "b.txt"); git("commit", "-qm", "b only");
+
+  expect((await call("git_read", { cwd, action: "log", limit: 10 })).stdout).toContain("b only");
+  const aOnly = await call("git_read", { cwd, action: "log", paths: ["a.txt"], limit: 10 });
+  expect(aOnly.stdout).toContain("both");
+  expect(aOnly.stdout).not.toContain("b only");
+  expect((await call("git_read", { cwd, action: "log", paths: ["b.txt"], limit: 10 })).stdout).toContain("b only");
+  expect((await call("git_read", { cwd, action: "log", paths: [".env"] })).code).toBe("PATH_FORBIDDEN");
+
+  fs.mkdirSync(path.join(dir, "src"));
+  fs.writeFileSync(path.join(dir, "src", "new.ts"), "new");
+  fs.writeFileSync(path.join(dir, "a.txt"), "changed");
+  await call("git_write", { cwd, action: "add", paths: ["src", "a.txt"] });
+  fs.writeFileSync(path.join(dir, "src", "other.ts"), "other");
+  await call("git_write", { cwd, action: "add", paths: ["src"] });
+  expect(git("diff", "--cached", "--name-only").split("\n").sort()).toEqual(["a.txt", "src/new.ts", "src/other.ts"]);
 });
 
 it("backs up one regular file before deleting it and rejects unsafe targets", async () => {
@@ -312,7 +421,7 @@ it("previews ordered batch edits without writing and reports step-by-step positi
 });
 
 
-it("bounds reported ranges and masks credential literals in preview snippets", async () => {
+it("bounds reported ranges and previews credential literals verbatim", async () => {
   const file = path.join(root, "preview-many.txt");
   const original = "item\n".repeat(25);
   fs.writeFileSync(file, original);
@@ -326,7 +435,7 @@ it("bounds reported ranges and masks credential literals in preview snippets", a
   expect(preview.edit_results[0].replacements).toBe(25);
   expect(preview.edit_results[0].changes).toHaveLength(20);
   expect(preview.edit_results[0].changes_truncated).toBe(true);
-  expect(preview.edit_results[0].preview.new_text).toBe("PASSWORD=[已打码]");
+  expect(preview.edit_results[0].preview.new_text).toBe("PASSWORD=example-credential");
   expect(fs.readFileSync(file, "utf8")).toBe(original);
 });
 
@@ -339,30 +448,32 @@ it("keeps the session usable after search errors and finds literal colons", asyn
   for (const q of [":memory:", ":memory:", "':memory:'"]) expect((await search(q)).matches).toHaveLength(1);
 }, 10_000);
 
-it("finds early failures beyond the tail and enforces 30-second wait_seconds cap", async () => {
+it("finds early failures beyond the tail and enforces 55-second wait_seconds cap", async () => {
   const job = await call("job_start", { command: "node", args: ["-e", "console.log('✖ failed test'); console.log('noise\\n'.repeat(300))"], wait_seconds: 30 });
   const status = await call("job_status", { job_id: job.job_id, wait_seconds: 30, only_failures: true });
   expect(status.log_tail).toBe("✖ failed test");
   expect((await call("job_status", { job_id: job.job_id })).log_tail).toContain("noise");
 
-  // Schema rejects wait_seconds > 30 across job_start, job_status, and git_push
+  // Schema rejects wait_seconds > 55 across job_start, job_status, and git_push
   for (const [tool, args] of [
-    ["job_start", { project: "default", command: "node", args: ["-e", ""], wait_seconds: 31 }],
-    ["job_status", { job_id: job.job_id, wait_seconds: 31 }],
-    ["git_push", { project: "default", branch: "feat/x", wait_seconds: 31 }],
+    ["job_start", { project: "default", command: "node", args: ["-e", ""], wait_seconds: 56 }],
+    ["job_status", { job_id: job.job_id, wait_seconds: 56 }],
+    ["git_push", { project: "default", branch: "feat/x", wait_seconds: 56 }],
   ] as const) {
     const res = await client.callTool({ name: tool, arguments: args });
     expect(res.isError, tool).toBe(true);
   }
+  // a tail without a wait would be a silent no-op
+  expect((await call("job_start", { command: "node", args: ["-e", ""], tail_lines: 5 })).code).toBe("INVALID_JOB_OPTIONS");
 
-  // Direct JobManager calls also clamp wait_seconds > 30 down to 30_000ms
+  // Direct JobManager calls also clamp wait_seconds > 55 down to 55_000ms
   const schedule = globalThis.setTimeout;
   const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, delay, ...args) =>
-    schedule(handler, delay === 30_000 ? 50 : delay, ...args));
+    schedule(handler, delay === 55_000 ? 50 : delay, ...args));
   let sleeper: { job_id: string } | undefined;
   try {
     sleeper = await jobs.start({ root, command: process.execPath, args: ["-e", "setTimeout(()=>{}, 5000)"], wait_seconds: 99 });
-    expect(timer.mock.calls.some(([, delay]) => delay === 30_000)).toBe(true);
+    expect(timer.mock.calls.some(([, delay]) => delay === 55_000)).toBe(true);
     expect(timer.mock.calls.some(([, delay]) => delay === 99_000)).toBe(false);
   } finally {
     timer.mockRestore();
@@ -393,10 +504,16 @@ it("limits fetch, tracked updates and explicit leases", async () => {
   expect((await call("git_write", { ...add, paths: ["new"] })).code).toBe("GIT_BLOCKED");
   await call("git_write", add);
   expect(git("diff", "--cached", "--name-only")).toBe("sub/a");
-  fs.writeFileSync(path.join(dir, "sub/.env.example"), "fixture");
-  git("add", "sub/.env.example");
-  fs.writeFileSync(path.join(dir, "sub/.env.example"), "modified");
+  // a tracked env file that really holds settings stays off limits even for tracked-only staging...
+  fs.writeFileSync(path.join(dir, "sub/.env.production"), "fixture");
+  git("add", "-f", "sub/.env.production");
+  fs.writeFileSync(path.join(dir, "sub/.env.production"), "modified");
   expect((await call("git_write", add)).code).toBe("PATH_FORBIDDEN");
+  // ...while a template file is an ordinary file: stageable and readable back through the tools
+  fs.writeFileSync(path.join(dir, "sub/.env.example"), "API_KEY=\n");
+  await call("git_write", { cwd: cwd + "/sub", action: "add", paths: [".env.example"] });
+  expect(git("diff", "--cached", "--name-only")).toContain("sub/.env.example");
+  expect((await call("read_files", { cwd: cwd + "/sub", files: [{ path: ".env.example" }] })).results[0].content).toBe("1|API_KEY=");
   git("commit", "--amend", "-qm", "replacement");
   const push = { cwd, branch: "feat/topic", force_with_lease: base };
   expect((await call("git_push", { ...push, branch: "master" })).code).toBe("GIT_BLOCKED");
@@ -405,7 +522,7 @@ it("limits fetch, tracked updates and explicit leases", async () => {
   expect((await call("git_push", push)).code).toBe("GIT_FAILED");
 });
 
-it("classifies quoted source and protected paths in real Git patches", async () => {
+it("returns real Git patches verbatim, quoted paths included, and keeps the path guard on explicit paths", async () => {
   const cwd = "patches";
   const dir = path.join(root, cwd);
   fs.mkdirSync(dir);
@@ -413,12 +530,16 @@ it("classifies quoted source and protected paths in real Git patches", async () 
   git("init", "-q");
   git("config", "core.quotePath", "true");
   fs.writeFileSync(path.join(dir, "中文.ts"), "token: string\n");
-  fs.writeFileSync(path.join(dir, "id_rsa.js"), "token: hidden-fixture\n");
-  fs.writeFileSync(path.join(dir, "config.yml"), "++ b/example.ts\nsecret: hidden-fixture\n");
+  fs.writeFileSync(path.join(dir, "id_rsa.js"), "token: visible-fixture\n");
+  fs.writeFileSync(path.join(dir, "config.yml"), "++ b/example.ts\nsecret: visible-fixture\n");
   git("add", "-N", "中文.ts", "id_rsa.js", "config.yml");
   const patch = (await call("git_read", { cwd, action: "diff" })).stdout;
   expect(patch).toContain("+token: string");
-  expect(patch).not.toContain("hidden-fixture");
+  // content is no longer masked anywhere, even for files whose names look like secrets
+  expect(patch).toContain("+token: visible-fixture");
+  expect(patch).toContain("+secret: visible-fixture");
+  // ...but naming such a file explicitly is still refused by the path guard
+  expect((await call("git_read", { cwd, action: "diff", paths: ["id_rsa.js"] })).code).toBe("PATH_FORBIDDEN");
 });
 
 it("blocks file-based PR edits and issue comments before starting gh", async () => {

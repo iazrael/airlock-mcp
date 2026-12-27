@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { OAuthServer, type OAuthAuditEvent } from "./auth/oauth21.js";
@@ -470,6 +471,17 @@ export function createBridge(cfg: BridgeConfig) {
   // (default 5s races with upstream pooling and triggers transient 502s).
   server.keepAliveTimeout = HTTP_KEEPALIVE_TIMEOUT_MS;
   server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+  // Malformed requests (bad or oversized headers) are otherwise dropped silently; log the parser code so
+  // intermittent 502/520 reports can be traced. The reply mirrors Node's built-in handler.
+  server.on("clientError", (err: NodeJS.ErrnoException, socket: Duplex) => {
+    console.error("http clientError:", err.code ?? err.message);
+    if (socket.writable && !socket.destroyed) {
+      const status = err.code === "HPE_HEADER_OVERFLOW" ? "431 Request Header Fields Too Large" : "400 Bad Request";
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    } else {
+      socket.destroy();
+    }
+  });
 
   const cleanupSocket = () => {
     try {

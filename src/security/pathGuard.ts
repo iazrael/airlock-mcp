@@ -9,11 +9,15 @@ export class BridgeError extends Error {
 }
 
 const SECRET_BASENAME = [/^\.env$/i, /^\.env\..+/i, /\.pem$/i, /\.key$/i, /^id_rsa/i, /^id_ed25519/i];
+// Env templates are meant to be committed and read back, so they are not treated as secrets.
+// Anything else under .env.* (.env.local, .env.production, even .env.example.bak) stays off limits.
+const TEMPLATE_BASENAME = /^\.env\.(?:example|sample|template|dist)$/i;
 
 export function isSecretPath(rel: string): boolean {
   const segs = rel.split(path.sep).filter(Boolean);
   if (segs.some((s) => s.toLowerCase() === ".ssh")) return true;
   const base = segs[segs.length - 1] ?? "";
+  if (TEMPLATE_BASENAME.test(base)) return false;
   return SECRET_BASENAME.some((re) => re.test(base));
 }
 

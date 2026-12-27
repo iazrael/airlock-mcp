@@ -4,7 +4,7 @@
 
 自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
 
-> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 71 条 Vitest 安全与端到端验收用例。
+> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带一套 Vitest 安全与端到端验收用例（`npm test`）。
 
 ## 使用效果
 
@@ -20,7 +20,7 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 
 - **隐蔽前缀 + OAuth 2.1 分级授权、部署者验证与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。默认仅本次使用（30 分钟），开启后台续期（闲置 30 天 / 最长 90 天上限）须经部署者验证（可选 6 位 TOTP `ADMIN_TOTP_SECRET` 或本机 CLI `npm run airlock -- approve-code` 一次性批准码；支持 `REQUIRE_DEPLOYER_AUTH=1` 严格准入），并可通过本机 CLI（`grants list / revoke`、`clients list`、`audit`）免重启查看或单独断开连接。
 - **多工作区路由**：通过 `WORKSPACE_ROOT`（保留别名 `default`）和 `WORKSPACE_ROOTS` 隔离暴露多个本地项目；每个路径工具必选 `project`，未知项目直接报错。
-- **15 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
+- **16 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
 
 | 分组 | 工具 | 权限标注 | 用途 |
 | :--- | :--- | :--- | :--- |
@@ -28,10 +28,11 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 | 文件浏览与搜索 | `list_dir`、`read_files`、`search_text` | 只读 (`RO`) | 支持 cwd、单/批量读文件、按 .gitignore 和 glob 搜索 |
 | 文件编辑 | `edit_files`、`create_file` | 可逆写 | 精确匹配、行范围、`dry_run` 和修改行号。全量预检后备份并写入 |
 | 文件删除 | `delete_file` | 破坏性 | 先备份再删除单个普通文件，可按 SHA-256 核对内容 |
-| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 破坏性 | 工作树查询、受控拉取/暂存/安全删分支（`-d`）/白名单变基、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
-| 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 直接启动进程，支持短等待、白名单环境变量、日志分页和正则检索 |
+| 项目检查 | `project_check` | 可逆写 | 跑 `package.json` 里已有的检查脚本（含 `test:client` 这类子脚本），可一次串行跑完整条验证链、遇错即停，或用本地 tsx / vitest / jest / mocha 定向跑测试文件 |
+| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 破坏性 | 工作树查询、受控拉取/暂存（含 `.` 和子目录，逐文件过敏感路径检查）/安全删分支（`-d`）/白名单变基、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
+| 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 直接启动进程，支持短等待、自定义环境变量（保留键除外）、日志分页和正则检索 |
 
-- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、源码原样返回，配置与任务日志流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
+- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.env.*`（`.env.example`、`.env.sample` 这类模板除外）、`.ssh`/`*.pem`/`*.key`（文件、Git 输出与任务日志原样返回，不打码）、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
 
 ## 快速开始
 
@@ -105,4 +106,4 @@ npm run makelink
 
 ## 文档
 
-更多架构设计、OAuth 流程、安全边界与已知残留风险见 [docs/README.md](docs/README.md)。
+工具用法见 [docs/README.md](docs/README.md)；更多架构设计、OAuth 流程、安全边界与已知残留风险也在那里。

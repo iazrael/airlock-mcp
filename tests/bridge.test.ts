@@ -1,14 +1,14 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { OAuthServer } from "../src/auth/oauth21.js";
 import { computeTotp, decodeBase32, generateTotpSecret, verifyTotp } from "../src/auth/totp.js";
-import { StreamRedactor, redactText } from "../src/security/credentialPrivacy.js";
-import { resolveSafe } from "../src/security/pathGuard.js";
+import { isSecretPath, resolveSafe } from "../src/security/pathGuard.js";
 import { createFile, editFiles, listDir, pruneBackups, readFiles, searchText } from "../src/tools/fsTools.js";
 import { gitPush, gitRead, gitWrite } from "../src/tools/gitTools.js";
 import { JobManager, jobEnv, validateCommand } from "../src/jobs/jobManager.js";
@@ -278,82 +278,64 @@ describe("3. path traversal, symlink escape, read_files & list_dir", () => {
   });
 });
 
-describe("4. redaction & marker write-back rejection", () => {
-  it("redacts chunk-split UTF-8 keys, YAML block scalars, JSON, PEM; keeps benign identifiers", () => {
-    const text = [
-      "密码=hunter2长密码",
+describe("4. verbatim file text & secret-path refusal", () => {
+  it("returns JSON, YAML and PEM content verbatim, including key names that look like credentials", () => {
+    // Shapes reported from the field: i18n keys, dependency names and nested objects were masked whole
+    const locale = [
+      "{",
+      '  "apiKeys": {',
+      '    "newKey": { "create": "Create key" },',
+      '    "apiKey": "API key",',
+      '    "bypassPermissions": "Bypass permissions",',
+      '    "password": "Password",',
+      '    "invalidCredentials": "Invalid credentials"',
+      "  }",
+      "}",
+    ].join("\n") + "\n";
+    fs.writeFileSync(path.join(ws, "settings.json"), locale);
+    fs.writeFileSync(path.join(ws, "pkg.json"), '{\n  "devDependencies": {\n    "@types/jsonwebtoken": "^9.0.7"\n  }\n}\n');
+    fs.writeFileSync(path.join(ws, "cfg.yaml"), [
+      "host: localhost",
+      "api_key: supersecretvalue",
       "db:",
       "  password: |",
-      "    line-one",
-      "    line-two",
-      "  host: localhost",
-      '{"token": "abc123def"}',
-      "{",
-      '  "api_secret":',
-      '    "multi-line-value"',
-      "}",
+      "    multiline-secret-1",
+      "    multiline-secret-2",
+      "  user: app",
       "-----BEGIN PRIVATE KEY-----",
-      "MIIEvQIBADANBgkq",
+      "abc/def+ghi/jklmno",
       "-----END PRIVATE KEY-----",
-      "Authorization: Bearer abc.def.ghi",
-      "job_20261213_sample_test_name passed",
-      "commit 0123456789abcdef0123456789abcdef01234567",
-    ].join("\n") + "\n";
-    const bytes = Buffer.from(text, "utf8");
-    const r = new StreamRedactor();
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 7) out += r.feed(bytes.subarray(i, i + 7));
-    out += r.end();
-    for (const leak of ["hunter2", "line-one", "line-two", "abc123def", "multi-line-value", "MIIEvQ", "abc.def.ghi"]) {
-      expect(out, leak).not.toContain(leak);
-    }
-    expect(out).toContain("[已打码]");
-    expect(out).toContain("host: localhost");
-    expect(out).toContain("job_20261213_sample_test_name");
-    expect(out).toContain("0123456789abcdef0123456789abcdef01234567");
-    expect(redactText("x=1\n")).toBe("x=1\n");
-  });
-
-  it("read_files redacts start-of-line and multi-line secrets even when start_line skips the key line", () => {
-    const f = path.join(ws, "cfg.yaml");
-    fs.writeFileSync(
-      f,
-      [
-        "host: localhost",
-        "api_key: supersecretvalue",
-        "db:",
-        "  password: |",
-        "    multiline-secret-1",
-        "    multiline-secret-2",
-        "  user: app",
-        "-----BEGIN PRIVATE KEY-----",
-        "abc/def+ghi/jklmno",
-        "-----END PRIVATE KEY-----",
-      ].join("\n") + "\n",
-    );
-    const [full, midYaml, midPem] = readFiles(ctx, {
+    ].join("\n") + "\n");
+    const results = readFiles(ctx, {
       files: [
-        { path: "cfg.yaml" },
-        { path: "cfg.yaml", start_line: 5, end_line: 7 },
-        { path: "cfg.yaml", start_line: 9, end_line: 10 },
+        { path: "settings.json" },
+        { path: "pkg.json", start_line: 3, end_line: 3 },
+        { path: "cfg.yaml", start_line: 5, end_line: 10 },
+        { path: ".env" },
       ],
     }).results;
-    if ("code" in full || "code" in midYaml || "code" in midPem) throw new Error("unexpected read error");
-    expect(full.content).toContain("1|host: localhost");
-    expect(full.content).toContain("2|api_key: [已打码]");
-    expect(full.content).not.toContain("multiline-secret");
-    expect(full.content).not.toContain("abc/def+ghi");
-
-    // Requesting start_line in the middle of a YAML block scalar or PEM must still stay redacted
-    expect(midYaml.content).not.toContain("multiline-secret");
-    expect(midYaml.content).toContain("7|  user: app");
-    expect(midPem.content).not.toContain("abc/def+ghi");
+    expect(results[0]).toMatchObject({ content: locale.trimEnd().split("\n").map((l, i) => `${i + 1}|${l}`).join("\n") });
+    expect(results[1]).toMatchObject({ content: '3|    "@types/jsonwebtoken": "^9.0.7"' });
+    // later start_line values see the same raw text, multi-line values and PEM bodies included
+    expect(results[2]).toMatchObject({
+      content: ["    multiline-secret-1", "    multiline-secret-2", "  user: app", "-----BEGIN PRIVATE KEY-----", "abc/def+ghi/jklmno", "-----END PRIVATE KEY-----"]
+        .map((l, i) => `${i + 5}|${l}`).join("\n"),
+    });
+    // secret files stay refused by path; they never reach content handling
+    expect(results[3]).toMatchObject({ code: "PATH_FORBIDDEN" });
+    expect(searchText(ctx, { path: "settings.json", query: '"apiKeys": {' }).matches).toMatchObject([{ line: 2 }]);
   });
 
-  it("edit_files rejects [已打码], binary, resulting >5MiB, and handles long Chinese paths for backups", () => {
+  it("writes the literal text \"[已打码]\" instead of rejecting it", () => {
+    createFile(ctx, { path: "notes.md", content: "docs mention [已打码]\n" });
+    const r = editFiles(ctx, { edits: [{ path: "notes.md", old_text: "[已打码]", new_text: "[已打码]!" }] });
+    if ("dry_run" in r) throw new Error("expected write result");
+    expect(fs.readFileSync(path.join(ws, "notes.md"), "utf8")).toBe("docs mention [已打码]!\n");
+  });
+
+  it("edit_files rejects binary, resulting >5MiB, and handles long Chinese paths for backups", () => {
     const f = path.join(ws, "b.txt");
     fs.writeFileSync(f, "keep me\n");
-    expect(() => editFiles(ctx, { edits: [{ path: "b.txt", old_text: "keep", new_text: "[已打码]" }] })).toThrow(/REDACTION_MARKER_REJECTED/);
     expect(() => editFiles(ctx, { edits: [{ path: "b.txt", old_text: "keep", new_text: "x".repeat(5 * 1024 * 1024 + 1) }] })).toThrow(/CONTENT_TOO_LARGE/);
     expect(() => editFiles(ctx, { edits: [{ path: "binary.bin", old_text: "a", new_text: "b" }] })).toThrow(/BINARY_FILE/);
     // resulting-size expansion guard (small new_text repeated many times > 5MiB)
@@ -374,6 +356,20 @@ describe("4. redaction & marker write-back rejection", () => {
     const zhEdit = editFiles(ctx, { edits: [{ path: longZh, old_text: "hello", new_text: "world" }] });
     if ("dry_run" in zhEdit) throw new Error("expected write result");
     expect(fs.existsSync(zhEdit.results[0].backup_path)).toBe(true);
+  });
+  it("lets env templates through while real env files and everything under .ssh stay refused", () => {
+    for (const ok of [".env.example", ".env.sample", ".env.template", ".env.dist", "config/.ENV.EXAMPLE", "env.example"]) {
+      expect(isSecretPath(ok), ok).toBe(false);
+    }
+    for (const no of [".env", ".env.local", ".env.production", ".env.examples", ".env.example.bak", ".ssh/.env.example", ".ssh/config", "deploy.pem", "id_rsa", "id_ed25519.pub"]) {
+      expect(isSecretPath(no), no).toBe(true);
+    }
+    createFile(ctx, { path: ".env.example", content: "API_KEY=\n" });
+    expect(readFiles(ctx, { files: [{ path: ".env.example" }, { path: ".env.production" }] }).results).toMatchObject([
+      { content: "1|API_KEY=" },
+      { code: "PATH_FORBIDDEN" },
+    ]);
+    expect(searchText(ctx, { path: ".env.example", query: "API_KEY" }).matches).toMatchObject([{ path: ".env.example", line: 1 }]);
   });
 });
 
@@ -396,9 +392,7 @@ describe("4b. create_file creates only", () => {
     expect(() => createFile(ctx, { path: "dangling.txt", content: "x" })).toThrow(/FILE_EXISTS/);
     expect(fs.existsSync(target)).toBe(false);
   });
-  it("rejects [已打码] content and >5MiB content without creating the file", () => {
-    expect(() => createFile(ctx, { path: "d.txt", content: "x [已打码] y" })).toThrow(/REDACTION_MARKER_REJECTED/);
-    expect(fs.existsSync(path.join(ws, "d.txt"))).toBe(false);
+  it("rejects >5MiB content without creating the file", () => {
     expect(() => createFile(ctx, { path: "big.bin", content: "x".repeat(5 * 1024 * 1024 + 1) })).toThrow(/CONTENT_TOO_LARGE/);
     expect(fs.existsSync(path.join(ws, "big.bin"))).toBe(false);
   });
@@ -467,13 +461,11 @@ describe("4c. atomic batch edit_files (multi-file and same-file multi-hunk)", ()
     expect(fs.readFileSync(path.join(ws, filename), "utf8")).toBe(content);
   });
 
-  it("rejects oversized batches, redaction, and empty input", () => {
+  it("rejects oversized batches and empty input", () => {
     createFile(ctx, { path: "b5.txt", content: "a\n" });
     expect(() => editFiles(ctx, {
       edits: Array.from({ length: 21 }, (_, i) => ({ path: `x${i}.txt`, old_text: "a", new_text: "b" })),
     })).toThrow(/BATCH_TOO_LARGE/);
-    expect(() => editFiles(ctx, { edits: [{ path: "b5.txt", old_text: "a", new_text: "[已打码]" }] }))
-      .toThrow(/REDACTION_MARKER_REJECTED/);
     expect(() => editFiles(ctx, { edits: [] })).toThrow(/BATCH_EMPTY/);
     expect(fs.readFileSync(path.join(ws, "b5.txt"), "utf8")).toBe("a\n");
   });
@@ -706,19 +698,28 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     await expect(jobs.start({ root: ws, command: "node", args: ["-v"], cwd: "no-such-dir" })).rejects.toThrow(/CWD_NOT_FOUND/);
   });
 
-  it("redacts secrets before persisting job.log so disk logs never contain plaintext secrets", async () => {
+  it("persists job output verbatim and strips ANSI colour codes only on read", async () => {
     const s = await jobs.start({
       root: ws,
       command: "node",
-      args: ["-e", "console.log('API_TOKEN=supersecret_disk_value_123')"],
+      // escape codes and a multi-byte character ("中文") written across separate chunks
+      args: ["-e", [
+        "console.log('API_TOKEN=supersecret_disk_value_123')",
+        "process.stdout.write('\\u001b[31m')",
+        "process.stdout.write(Buffer.from([0xe4, 0xb8]))",
+        "process.stdout.write(Buffer.from([0xad, 0xe6, 0x96, 0x87]))",
+        "process.stdout.write('\\u001b[39m\\n')",
+      ].join("; ")],
       wait_seconds: 5,
     });
     expect(s.status).toBe("completed");
     if (!("log_tail" in s)) throw new Error("expected log_tail");
-    expect(s.log_tail).toBe("API_TOKEN=[已打码]");
+    expect(s.log_tail).toBe("API_TOKEN=supersecret_disk_value_123\n中文");
+    // the log on disk keeps the raw bytes; only what is returned to the client is cleaned
     const diskLog = fs.readFileSync(path.join(s.temp_dir, "job.log"), "utf8");
-    expect(diskLog).not.toContain("supersecret_disk_value_123");
-    expect(diskLog).toContain("[已打码]");
+    expect(diskLog).toContain("API_TOKEN=supersecret_disk_value_123");
+    expect(diskLog).toContain("\u001b[31m中文\u001b[39m");
+    expect((await jobs.log({ job_id: s.job_id, query: "中文" })).lines[0].text).toBe("中文");
   });
 
   it("command policy: gh pr allowlist, exact push shape, git global flag block, rg/grep ignore-bypass block, network binaries blocked", () => {
@@ -844,6 +845,10 @@ describe("5. clean-room jobs, wait_seconds, job_list, process-group kill", () =>
     const gitJob = jobEnv({ keepHome: false, gh: false, git: true }, "/job-homes/mcp-job-x");
     expect(gitJob.GIT_TERMINAL_PROMPT).toBe("0");
     expect(gitJob.GH_TOKEN).toBeUndefined();
+    // every job starts quiet: no colour, no npm update notice
+    for (const env of [gh, push, plain, gitJob]) {
+      expect(env).toMatchObject({ NO_COLOR: "1", FORCE_COLOR: "0", NPM_CONFIG_UPDATE_NOTIFIER: "false" });
+    }
     delete process.env.BRIDGE_INTERNAL_SECRET;
     delete process.env.GH_TOKEN;
   });
@@ -1027,10 +1032,11 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
     expect(wtStatus.stdout).toContain("feat/bot-memory");
     expect(wtStatus.stdout).toContain("new.txt");
 
-    // passing "." in add paths gives PATH_INVALID; diff "." works
-    await expect(gitWrite(repo, { action: "add", cwd: ".worktrees/bot-memory", paths: ["."] }))
-      .rejects.toThrow(/PATH_INVALID/);
-    expect((await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory", paths: ["."] })).stdout).toContain("+2");
+    // "." in add paths stages everything under cwd: the modified f.txt and the untracked new.txt
+    await gitWrite(repo, { action: "add", cwd: ".worktrees/bot-memory", paths: ["."] });
+    expect((await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory" })).stdout).toBe("");
+    expect((await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory", paths: ["."] })).stdout).toBe("");
+    expect((await gitRead(repo, { action: "diff", cwd: ".worktrees/bot-memory", staged: true, stat_only: true })).stdout).toContain("new.txt");
     expect((await gitRead(repo, { action: "show", cwd: ".worktrees/bot-memory", ref: "", stat_only: true })).stdout).toContain("init");
 
     await gitWrite(repo, { action: "add", cwd: ".worktrees/bot-memory", paths: ["f.txt", "new.txt"] });
@@ -1054,18 +1060,56 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
     expect((await gitRead(repo, { action: "log", limit: 1 })).stdout).toContain("main commit");
   });
 
-  it("supports git_read diff check=true for whitespace/conflict checks with strict redaction", async () => {
+  it("refuses parameters an action would ignore; show and status accept paths, log accepts stat_only", async () => {
+    // show with paths is limited to those files: "main commit" only added main-edit.txt
+    const shown = await gitRead(repo, { action: "show", paths: ["main-edit.txt"] });
+    expect(shown.stdout).toContain("main commit");
+    expect(shown.stdout).toContain("+ok");
+    expect(shown.stdout).not.toContain("f.txt");
+    // a commit that did not touch the path is filtered out entirely, exactly as git log does
+    expect((await gitRead(repo, { action: "show", paths: ["f.txt"] })).stdout).toBe("");
+    const init = execFileSync("git", ["rev-parse", "HEAD~1"], { cwd: repo, encoding: "utf8" }).trim();
+    const first = await gitRead(repo, { action: "show", ref: init, paths: ["f.txt"] });
+    expect(first.stdout).toContain("+1");
+    expect(first.stdout).not.toContain("main-edit.txt");
+    expect((await gitRead(repo, { action: "status", paths: ["f.txt"] })).stdout).toContain("## main");
+    expect((await gitRead(repo, { action: "log", stat_only: true, limit: 1 })).stdout).toContain("main-edit.txt");
+    for (const bad of [
+      { action: "log", staged: true },
+      { action: "log", branch: "main" },
+      { action: "status", limit: 5 },
+      { action: "status", check: true },
+      { action: "remote_head", branch: "main", paths: ["f.txt"] },
+      { action: "worktree_list", ref: "HEAD" },
+      { action: "show", staged: true },
+    ] as const) {
+      await expect(gitRead(repo, bad), JSON.stringify(bad)).rejects.toThrow(/GIT_BLOCKED.*does not use/);
+    }
+    for (const bad of [
+      { action: "commit", cwd: ".", message: "only these?", paths: ["f.txt"] },
+      { action: "worktree_add", cwd: ".worktrees/never", message: "x" },
+      { action: "worktree_remove", cwd: ".worktrees/never", paths: ["a"] },
+      { action: "add", cwd: ".", paths: ["f.txt"], message: "x" },
+      { action: "fetch", cwd: ".", branch: "main", message: "x" },
+      { action: "add", cwd: ".", paths: ["f.txt"], rebase_op: "start" },
+    ] as const) {
+      await expect(gitWrite(repo, bad), JSON.stringify(bad)).rejects.toThrow(/GIT_BLOCKED.*does not use/);
+    }
+    expect(fs.existsSync(path.join(repo, ".worktrees", "never"))).toBe(false);
+    expect((await gitRead(repo, { action: "log", limit: 1 })).stdout).toContain("main commit");
+  });
+
+  it("supports git_read diff check=true for whitespace/conflict checks with verbatim offending lines", async () => {
     const clean = await gitRead(repo, { action: "diff", check: true });
     expect(clean).toEqual({ ok: true, stdout: "", stderr: "" });
 
-    // Trailing whitespace triggers exit code 2 -> ok: false (not GIT_FAILED) and strictly redacts secrets
+    // Trailing whitespace triggers exit code 2 -> ok: false (not GIT_FAILED); the offending line is returned as-is
     fs.writeFileSync(path.join(repo, "f.txt"), "API_KEY=supersecret123   \n");
     try {
       const dirty = await gitRead(repo, { action: "diff", check: true });
       expect(dirty.ok).toBe(false);
       expect(dirty.stdout).toContain("f.txt:1: trailing whitespace");
-      expect(dirty.stdout).toContain("[已打码]");
-      expect(dirty.stdout).not.toContain("supersecret123");
+      expect(dirty.stdout).toContain("+API_KEY=supersecret123");
 
       // staged check stays clean while unstaged
       expect((await gitRead(repo, { action: "diff", check: true, staged: true })).ok).toBe(true);
@@ -1076,6 +1120,51 @@ describe("6. split git_read, git_write & git_push sandbox", () => {
     await expect(gitRead(repo, { action: "diff", check: true, stat_only: true })).rejects.toThrow(/GIT_BLOCKED/);
     await expect(gitRead(repo, { action: "status", check: true })).rejects.toThrow(/GIT_BLOCKED/);
     await expect(gitRead(repo, { action: "diff", check: true, ref: "nonexistentref999" })).rejects.toThrow(/GIT_FAILED/);
+  });
+
+  it("git_read log honours paths and git_write add stages a whole subdirectory in one entry", async () => {
+    const dirRepo = fs.mkdtempSync(path.join(tmp, "git-dir-repo-"));
+    const g = (...a: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...a], { cwd: dirRepo, stdio: "ignore" });
+    g("init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(dirRepo, "a.txt"), "a\n");
+    fs.writeFileSync(path.join(dirRepo, "b.txt"), "b\n");
+    g("add", "."); g("commit", "-q", "-m", "both");
+    fs.writeFileSync(path.join(dirRepo, "b.txt"), "b2\n");
+    g("add", "b.txt"); g("commit", "-q", "-m", "b only");
+
+    // paths limit the log to commits touching them; secret paths keep the path guard
+    expect((await gitRead(dirRepo, { action: "log", limit: 10 })).stdout).toContain("b only");
+    const aOnly = await gitRead(dirRepo, { action: "log", paths: ["a.txt"], limit: 10 });
+    expect(aOnly.stdout).toContain("both");
+    expect(aOnly.stdout).not.toContain("b only");
+    expect((await gitRead(dirRepo, { action: "log", paths: ["b.txt"], limit: 10 })).stdout).toContain("b only");
+    await expect(gitRead(dirRepo, { action: "log", paths: [".env"] })).rejects.toThrow(/PATH_FORBIDDEN/);
+
+    // one "." or subdirectory entry stages new and modified files beneath it, nested included
+    fs.mkdirSync(path.join(dirRepo, "src", "deep"), { recursive: true });
+    fs.writeFileSync(path.join(dirRepo, "src", "new.ts"), "n\n");
+    fs.writeFileSync(path.join(dirRepo, "src", "deep", "another.ts"), "m\n");
+    fs.writeFileSync(path.join(dirRepo, "a.txt"), "changed\n");
+    // an un-ignored .env anywhere under the pathspec refuses the whole add, "." included, before anything is staged
+    fs.writeFileSync(path.join(dirRepo, "src", ".env.local"), "SECRET=1\n");
+    await expect(gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["src"] })).rejects.toThrow(/PATH_FORBIDDEN/);
+    await expect(gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] })).rejects.toThrow(/PATH_FORBIDDEN/);
+    expect(execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: dirRepo, encoding: "utf8" }).trim()).toBe("");
+    fs.rmSync(path.join(dirRepo, "src", ".env.local"));
+    // a tracked key file with a modification is caught too. `id_rsa*` is start-anchored, so if `ls-files`
+    // ever emitted stage lines again ("100644 <hash> 0\tid_rsa_deploy") this is the shape that would slip through
+    fs.writeFileSync(path.join(dirRepo, "id_rsa_deploy"), "old\n");
+    g("add", "id_rsa_deploy"); g("commit", "-q", "-m", "add key");
+    fs.writeFileSync(path.join(dirRepo, "id_rsa_deploy"), "new\n");
+    await expect(gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] })).rejects.toThrow(/PATH_FORBIDDEN/);
+    expect(execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: dirRepo, encoding: "utf8" }).trim()).toBe("");
+    // staging the deletion of a tracked key file is refused the same way
+    fs.rmSync(path.join(dirRepo, "id_rsa_deploy"));
+    await expect(gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] })).rejects.toThrow(/PATH_FORBIDDEN/);
+    g("checkout", "--", "id_rsa_deploy");
+    await gitWrite(dirRepo, { action: "add", cwd: ".", paths: ["."] });
+    const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: dirRepo, encoding: "utf8" }).trim().split("\n").sort();
+    expect(staged).toEqual(["a.txt", "src/deep/another.ts", "src/new.ts"]);
   });
 
   it("throws GIT_FAILED on git command error and hard-blocks unsafe actions, escapes, and non-worktree remove", async () => {
@@ -1227,6 +1316,19 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
     try {
       const unauth = await fetch(o + P + "/mcp", { method: "POST", body: "{}" });
       expect(unauth.status).toBe(401);
+      // malformed HTTP gets Node's default-style reply and leaves a trace in the bridge log
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const raw = await new Promise<string>((resolve) => {
+          const sock = net.connect(addr.port, "127.0.0.1", () => sock.write("GARBAGE\r\n\r\n"));
+          sock.on("data", (d) => resolve(d.toString()));
+          sock.on("error", () => resolve(""));
+        });
+        expect(raw).toContain("HTTP/1.1 400 Bad Request");
+        expect(errorSpy.mock.calls.some((c) => String(c[0]).includes("clientError"))).toBe(true);
+      } finally {
+        errorSpy.mockRestore();
+      }
       for (const bare of ["/mcp", "/oauth/register", "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/icon.png"]) {
         expect((await fetch(o + bare, { method: bare === "/oauth/register" ? "POST" : "GET" })).status, bare).toBe(404);
       }
@@ -1310,38 +1412,48 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         ["list_projects", "include_worktrees"],
         ["list_projects", "cwd"],
         ["read_files", "OUTPUT_LIMIT"],
-        ["read_files", "[已打码]"],
+        ["read_files", "verbatim"],
+        ["read_files", "except templates such as .env.example"],
         ["search_text", ".gitignore"],
         ["search_text", "glob"],
+        ["search_text", "raw file text"],
         ["edit_files", "dry_run"],
         ["edit_files", "edit_results"],
         ["create_file", "edit_files"],
         ["delete_file", "expected_sha256"],
-        ["read_files", "unmasked"],
-        ["search_text", "raw source"],
-        ["edit_files", "source unmasked"],
-        ["git_read", "source patches"],
+        ["git_read", "verbatim"],
         ["git_read", "check=true"],
+        ["git_read", "log (paths filter"],
+        ["git_read", "rejects the rest with GIT_BLOCKED"],
         ["git_write", "fetch"],
         ["git_write", "update_tracked"],
+        ["git_write", "subdirectories"],
+        ["git_write", "checked against protected paths"],
+        ["git_write", "rejects the rest with GIT_BLOCKED"],
         ["git_write", "branch_delete"],
         ["git_write", "rebase"],
         ["git_write", "rebase_op"],
         ["git_push", "force_with_lease"],
         ["git_push", "job_status"],
-        ["git_push", "max wait_seconds: 30"],
+        ["git_push", "max wait_seconds: 55"],
         ["project_check", "test, build, lint, or typecheck"],
-        ["project_check", "Only test accepts files"],
-        ["project_check", "runner=tsx or runner=vitest"],
+        ["project_check", "test:<name>"],
+        ["project_check", "test:client"],
+        ["project_check", "stops at the first failure"],
+        ["project_check", "runner=tsx, vitest, jest or mocha"],
         ["project_check", "relative tsconfig"],
         ["project_check", "host user privileges"],
         ["job_start", "prefer project_check"],
         ["job_start", "pr edit"],
         ["job_start", "issue comment"],
         ["job_start", "os.homedir()"],
-        ["job_start", "1..30"],
+        ["job_start", "1..55"],
+        ["job_start", "NO_COLOR=1"],
+        ["job_start", "GIT_*"],
+        ["search_text", "300 characters"],
         ["job_status", "only_failures"],
-        ["job_status", "0..30"],
+        ["job_status", "0..55"],
+        ["job_status", "ANSI colour codes removed"],
         ["job_start", "--repo"],
         ["job_status", "job_log"],
         ["job_log", "is_regex"],
@@ -1349,8 +1461,11 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       ]) {
         expect(byName.get(name)?.description, name).toContain(hint);
       }
+      // content redaction is gone: no tool may still advertise the marker
       for (const t of tools) {
         expect(t.description, t.name).not.toMatch(/\b(read_file|edit_file)\b/);
+        expect(t.description, t.name).not.toContain("[已打码]");
+        expect(JSON.stringify(t.inputSchema.properties ?? {}), t.name).not.toContain("[已打码]");
       }
       // verify annotations match read-only vs reversible vs destructive gates
       for (const ro of ["list_projects", "list_dir", "read_files", "job_log", "search_text", "git_read", "job_status", "job_list"]) {
@@ -1372,20 +1487,28 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       }
       expect(byName.get("project_check")?.inputSchema.properties?.files?.description).toContain("symlinks outside cwd");
       expect(byName.get("project_check")?.inputSchema.properties?.action?.description).toContain("matching npm script unless a test runner is selected");
-      expect(byName.get("project_check")?.inputSchema.properties?.runner?.description).toContain("local tsx --test or vitest run");
+      // the allowed script names are visible to clients as a JSON Schema pattern
+      const actionPattern = (byName.get("project_check")?.inputSchema.properties?.action as { pattern?: string }).pattern;
+      expect(actionPattern && new RegExp(actionPattern).test("test:client")).toBe(true);
+      expect(actionPattern && new RegExp(actionPattern).test("build:desktop")).toBe(true);
+      expect(actionPattern && new RegExp(actionPattern).test("deploy")).toBe(false);
+      expect(actionPattern && new RegExp(actionPattern).test("pretest")).toBe(false);
+      expect((byName.get("project_check")?.inputSchema.properties?.actions as { items?: { pattern?: string } }).items?.pattern).toBe(actionPattern);
+      expect(byName.get("project_check")?.inputSchema.properties?.actions?.description).toContain("stopping at the first failure");
+      expect(byName.get("project_check")?.inputSchema.properties?.runner?.description).toContain("tsx --test, vitest run, jest or mocha");
       expect(byName.get("project_check")?.inputSchema.properties?.tsconfig?.description).toContain("relative to cwd");
 
       const checkDir = path.join(ws, ".worktrees", "check-fixture");
       fs.mkdirSync(path.join(checkDir, "nested"), { recursive: true });
       fs.writeFileSync(path.join(checkDir, "package.json"), "\uFEFF" + JSON.stringify({
-        scripts: Object.fromEntries(["typecheck", "lint", "build", "test"].map((action) => [action, "node check.cjs"])),
+        scripts: Object.fromEntries([...["typecheck", "lint", "build", "test"].map((action) => [action, "node check.cjs"]), ["test:client", "node check.cjs"]]),
       }));
       fs.writeFileSync(path.join(checkDir, "check.cjs"), "console.log(JSON.stringify([process.env.npm_lifecycle_event, ...process.argv.slice(2)]))");
       fs.writeFileSync(path.join(checkDir, "one test.ts"), "");
       fs.symlinkSync(path.join(ws, "a.txt"), path.join(checkDir, "outside.test.ts"));
-      const check = async (id: number, args: Record<string, unknown>) => (await parse(await rpc({
+      const check = async (id: number, args: Record<string, unknown>, cwd = ".worktrees/check-fixture") => (await parse(await rpc({
         jsonrpc: "2.0", id, method: "tools/call",
-        params: { name: "project_check", arguments: { project: "default", cwd: ".worktrees/check-fixture", wait_seconds: 5, ...args } },
+        params: { name: "project_check", arguments: { project: "default", cwd, wait_seconds: 5, ...args } },
       }, sid))).result;
       for (const [i, [action, files]] of ([
         ["typecheck", undefined], ["lint", undefined], ["build", undefined], ["test", ["one test.ts"]],
@@ -1402,8 +1525,23 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
           expect(log.result.content[0].text).toContain("./one test.ts");
         }
       }
+      // colon-namespaced sub-scripts of the four checks run like their parent; test:<name> accepts files
+      const sub = JSON.parse((await check(124, { action: "test:client", files: ["one test.ts"] })).content[0].text);
+      expect(sub).toMatchObject({ status: "completed", exit_code: 0 });
+      expect(sub.log_tail).toContain(JSON.stringify(["test:client", "./one test.ts"]));
+      const missingSub = await check(125, { action: "test:missing" });
+      expect(missingSub.isError).toBe(true);
+      expect(missingSub.content[0].text).toContain("PROJECT_SCRIPT_NOT_FOUND");
       for (const [i, [args, error]] of ([
+        [{}, "INVALID_CHECK_OPTIONS"],
+        [{ action: "test", actions: ["test"] }, "INVALID_CHECK_OPTIONS"],
+        [{ actions: ["test"], runner: "vitest", files: ["one test.ts"] }, "INVALID_CHECK_OPTIONS"],
+        [{ actions: ["deploy"] }, "Input validation error"],
         [{ action: "deploy" }, "Input validation error"],
+        [{ action: "pretest" }, "Input validation error"],
+        [{ action: "test-client" }, "Input validation error"],
+        [{ action: "test:client", runner: "vitest", files: ["one test.ts"] }, "INVALID_CHECK_OPTIONS"],
+        [{ action: "build:desktop", files: ["one test.ts"] }, "INVALID_CHECK_OPTIONS"],
         [{ action: "test", command: "node" }, "Input validation error"],
         [{ action: "test", args: ["--flag"] }, "Input validation error"],
         [{ action: "test", env: { NODE_ENV: "production" } }, "Input validation error"],
@@ -1426,9 +1564,34 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
         expect(result.content[0].text).toContain(error);
       }
       fs.writeFileSync(path.join(checkDir, "package.json"), '{"scripts":{"test":"node check.cjs"}}');
-      const missingScript = await check(105, { action: "lint" });
+      const missingScript = await check(126, { action: "lint" });
       expect(missingScript.isError).toBe(true);
       expect(missingScript.content[0].text).toContain("PROJECT_SCRIPT_NOT_FOUND");
+      // a chain is validated up front: the first script exists, the second does not, so nothing starts
+      const missingChain = await check(120, { actions: ["test", "lint"] });
+      expect(missingChain.isError).toBe(true);
+      expect(missingChain.content[0].text).toContain("PROJECT_SCRIPT_NOT_FOUND");
+
+      // actions run the npm scripts back to back inside one job; each step is marked in the log
+      const failDir = path.join(ws, ".worktrees", "check-fail");
+      fs.mkdirSync(failDir, { recursive: true });
+      fs.copyFileSync(path.join(checkDir, "check.cjs"), path.join(failDir, "check.cjs"));
+      fs.writeFileSync(path.join(failDir, "package.json"), JSON.stringify({ scripts: { typecheck: "node check.cjs", build: "node check.cjs" } }));
+      const chain = JSON.parse((await check(121, { actions: ["typecheck", "build"] }, ".worktrees/check-fail")).content[0].text);
+      expect(chain).toMatchObject({ status: "completed", exit_code: 0 });
+      const order = ["[1/2] npm run typecheck", '["typecheck"]', "[2/2] npm run build", '["build"]'];
+      const positions = order.map((item) => chain.log_tail.indexOf(item));
+      for (const at of positions) expect(at, order.join(" > ")).toBeGreaterThan(-1);
+      expect(positions).toEqual([...positions].sort((x, y) => x - y));
+      const listed = JSON.parse((await parse(await rpc({ jsonrpc: "2.0", id: 122, method: "tools/call", params: { name: "job_list", arguments: {} } }, sid))).result.content[0].text);
+      expect(listed.jobs[0]).toMatchObject({ command: "npm", args: ["run", "typecheck", "&&", "run", "build"] });
+      // the first failing step ends the job with its exit code and the rest are skipped
+      fs.writeFileSync(path.join(failDir, "fail.cjs"), "console.log('boom ' + process.env.npm_lifecycle_event); process.exit(3)");
+      fs.writeFileSync(path.join(failDir, "package.json"), JSON.stringify({ scripts: { typecheck: "node fail.cjs", build: "node check.cjs" } }));
+      const broken = JSON.parse((await check(123, { actions: ["typecheck", "build"] }, ".worktrees/check-fail")).content[0].text);
+      expect(broken).toMatchObject({ status: "failed", exit_code: 3 });
+      expect(broken.log_tail).toContain("npm run typecheck exited with code 3; skipping npm run build");
+      expect(broken.log_tail).not.toContain("[2/2]");
 
       fs.mkdirSync(path.join(checkDir, "node_modules", ".bin"), { recursive: true });
       fs.writeFileSync(path.join(checkDir, "runner.cjs"), "#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))", { mode: 0o755 });
@@ -1437,21 +1600,23 @@ describe("7. end-to-end /mcp over HTTP (smoke & tool annotations)", () => {
       for (const [i, [runner, tsconfig, args]] of ([
         ["tsx", "tsconfig.json", ["--tsconfig", "./tsconfig.json", "--test", "./one test.ts"]],
         ["vitest", undefined, ["run", "./one test.ts"]],
+        ["jest", undefined, ["./one test.ts"]],
+        ["mocha", undefined, ["./one test.ts"]],
       ] as const).entries()) {
         fs.symlinkSync("../../runner.cjs", path.join(checkDir, "node_modules", ".bin", runner));
-        const result = await check(110 + i, { action: "test", runner, tsconfig, files: ["one test.ts"] });
+        const result = await check(130 + i, { action: "test", runner, tsconfig, files: ["one test.ts"] });
         const job = JSON.parse(result.content[0].text);
         expect(job).toMatchObject({ status: "completed", exit_code: 0 });
         expect(job.log_tail).toContain(JSON.stringify(args));
       }
-      const outsideConfig = await check(112, { action: "test", runner: "tsx", tsconfig: "outside.json", files: ["one test.ts"] });
+      const outsideConfig = await check(132, { action: "test", runner: "tsx", tsconfig: "outside.json", files: ["one test.ts"] });
       expect(outsideConfig.isError).toBe(true);
       expect(outsideConfig.content[0].text).toContain("PATH_OUTSIDE_WORKSPACE");
       const outsideRunnerDir = path.join(checkDir, "nested", "node_modules", ".bin");
       fs.mkdirSync(outsideRunnerDir, { recursive: true });
       fs.writeFileSync(path.join(checkDir, "nested", "example.test.ts"), "");
       fs.symlinkSync(path.join(checkDir, "runner.cjs"), path.join(outsideRunnerDir, "tsx"));
-      const outsideRunner = await check(113, {
+      const outsideRunner = await check(133, {
         action: "test", runner: "tsx", cwd: ".worktrees/check-fixture/nested", files: ["example.test.ts"],
       });
       expect(outsideRunner.isError).toBe(true);

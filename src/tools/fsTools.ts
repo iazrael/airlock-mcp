@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BridgeError, isSecretPath, resolveSafe } from "../security/pathGuard.js";
-import { REDACTION_MARKER, redactText } from "../security/credentialPrivacy.js";
 
 export interface FsContext {
   root: string;
@@ -119,9 +118,7 @@ function readFile(ctx: FsContext, input: { path: string; start_line?: number; en
     throw new BridgeError("INVALID_RANGE", "end_line must be >= start_line");
   }
 
-  // Redact the full file before slicing so multi-line secrets (PEM, YAML block scalars,
-  // multi-line JSON values) cannot be bypassed by requesting a later start_line.
-  const lines = buf.length === 0 ? [] : redactText(buf.toString("utf8"), { file: p.rel }).split("\n");
+  const lines = buf.length === 0 ? [] : buf.toString("utf8").split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   const end = Math.min(input.end_line ?? start + 499, start + 499, lines.length);
 
@@ -248,7 +245,7 @@ export function searchText(
     const buf = fs.readFileSync(full);
     if (buf.length === 0 || isBinaryBuffer(buf)) return;
     filesScanned++;
-    const lines = redactText(buf.toString("utf8"), { file: rel }).split("\n");
+    const lines = buf.toString("utf8").split("\n");
     if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
     for (let i = 0; i < lines.length; i++) {
       if ((i & 255) === 0 && Date.now() > deadline) {
@@ -367,9 +364,8 @@ interface TextEdit {
 const MAX_REPORTED_CHANGES = 20;
 const MAX_PREVIEW_CHARS = 512;
 
-function previewEditText(edit: TextEdit, file: string) {
-  const oldText = redactText(edit.old_text, { file });
-  const newText = redactText(edit.new_text, { file });
+function previewEditText(edit: TextEdit) {
+  const { old_text: oldText, new_text: newText } = edit;
   return {
     old_text: oldText.slice(0, MAX_PREVIEW_CHARS),
     new_text: newText.slice(0, MAX_PREVIEW_CHARS),
@@ -478,9 +474,6 @@ export function editFiles(
 
   for (let i = 0; i < input.edits.length; i++) {
     const e = input.edits[i];
-    if (e.new_text.includes(REDACTION_MARKER) || e.old_text.includes(REDACTION_MARKER)) {
-      throw new BridgeError("REDACTION_MARKER_REJECTED", `edit[${i}] text contains ${REDACTION_MARKER}; re-read the real value locally`);
-    }
     if (e.old_text === "") throw new BridgeError("EMPTY_OLD_TEXT", `edit[${i}] old_text must not be empty`);
     totalNewBytes += Buffer.byteLength(e.new_text, "utf8");
     if (totalNewBytes > MAX_WRITE_BYTES) throw new BridgeError("CONTENT_TOO_LARGE", "batch exceeds 5MiB total new content");
@@ -504,7 +497,7 @@ export function editFiles(
     state.replacements += count;
     edit_results.push({
       path: state.path, replacements: count, changes, changes_truncated,
-      ...(input.dry_run ? { preview: previewEditText(e, p.rel) } : {}),
+      ...(input.dry_run ? { preview: previewEditText(e) } : {}),
     });
   }
 
@@ -549,9 +542,6 @@ export function editFiles(
 }
 
 export function createFile(ctx: FsContext, input: { path: string; content: string }) {
-  if (input.content.includes(REDACTION_MARKER)) {
-    throw new BridgeError("REDACTION_MARKER_REJECTED", `content contains ${REDACTION_MARKER}; re-read the real value locally`);
-  }
   if (Buffer.byteLength(input.content, "utf8") > MAX_WRITE_BYTES) {
     throw new BridgeError("CONTENT_TOO_LARGE", "content exceeds 5MiB write limit");
   }

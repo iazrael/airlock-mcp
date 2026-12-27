@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { BridgeError, resolveSafe } from "../security/pathGuard.js";
-import { redactText } from "../security/credentialPrivacy.js";
 
 const run = promisify(execFile);
 
@@ -84,9 +83,9 @@ function guardWord(value: string, what: string): void {
   }
 }
 
-function formatGitOutput(stdout: string, stderr: string, patch = false) {
-  let out = redactText(stdout, { patch });
-  let err = redactText(stderr);
+function formatGitOutput(stdout: string, stderr: string) {
+  let out = stdout;
+  let err = stderr;
   let truncated = false;
   if (out.length > MAX_GIT_OUTPUT_CHARS) {
     out = out.slice(0, MAX_GIT_OUTPUT_CHARS);
@@ -100,11 +99,11 @@ function formatGitOutput(stdout: string, stderr: string, patch = false) {
 }
 
 function formatGitErrorDetail(raw: string): string {
-  const redacted = redactText(raw.trim());
-  if (redacted.length > MAX_GIT_OUTPUT_CHARS) {
-    return `${redacted.slice(0, MAX_GIT_OUTPUT_CHARS)}...(truncated)`;
+  const detail = raw.trim();
+  if (detail.length > MAX_GIT_OUTPUT_CHARS) {
+    return `${detail.slice(0, MAX_GIT_OUTPUT_CHARS)}...(truncated)`;
   }
-  return redacted || "git command failed";
+  return detail || "git command failed";
 }
 
 function killProcessGroup(pid: number, sig: NodeJS.Signals): void {
@@ -216,7 +215,7 @@ async function git(cwd: string, args: string[], extraEnv: Record<string, string>
       env,
       maxBuffer: MAX_GIT_BUFFER_BYTES,
     });
-    return formatGitOutput(stdout, stderr, args[0] === "diff" || args[0] === "show");
+    return formatGitOutput(stdout, stderr);
   } catch (e) {
     const err = e as { stdout?: string; stderr?: string; message: string };
     throw new BridgeError("GIT_FAILED", formatGitErrorDetail(err.stderr || err.stdout || err.message));
@@ -343,11 +342,58 @@ function validateRebaseTargetRef(ref: string, pushPrefixes: string[]): void {
 const READ_ACTIONS = new Set<string>(["status", "diff", "log", "show", "worktree_list", "remote_head"]);
 const WRITE_ACTIONS = new Set<string>(["worktree_add", "worktree_remove", "add", "commit", "fetch", "branch_delete", "rebase"]);
 
+// The optional parameters each action really uses. Anything else is refused rather than dropped on the
+// floor, so a caller is never left believing a filter or path limit was applied.
+const READ_PARAMS: Record<GitReadAction, readonly string[]> = {
+  status: ["paths"],
+  diff: ["paths", "ref", "staged", "stat_only", "check"],
+  log: ["paths", "ref", "limit", "stat_only"],
+  show: ["paths", "ref", "stat_only"],
+  worktree_list: [],
+  remote_head: ["branch"],
+};
+const WRITE_PARAMS: Record<GitWriteAction, readonly string[]> = {
+  worktree_add: ["branch", "ref"],
+  worktree_remove: [],
+  add: ["paths", "update_tracked"],
+  commit: ["message"],
+  fetch: ["branch"],
+  branch_delete: ["branch"],
+  rebase: ["ref", "rebase_op"],
+};
+
+function rejectUnusedParams(input: object, used: readonly string[], action: string): void {
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined || key === "action" || key === "cwd" || key === "project") continue;
+    if (!used.includes(key)) {
+      throw new BridgeError("GIT_BLOCKED", `action="${action}" does not use ${key} (accepts ${used.join(", ") || "no optional parameters"})`);
+    }
+  }
+}
+
+/**
+ * Everything `git add` would stage under the given pathspecs: modified (incl. mode-only and
+ * intent-to-add), deleted, untracked and unmerged entries, as plain paths relative to cwd.
+ * No `-u`: it turns the `-m` output into stage lines ("<mode> <hash> <stage>\t<path>"), which would
+ * sneak a tracked, modified *.pem past the path guard as one nonsense "file name".
+ */
+async function filesGitWouldStage(cwd: string, pathspecs: string[]): Promise<string[]> {
+  try {
+    const { stdout } = await run("git", ["ls-files", "-m", "-d", "-o", "--exclude-standard", "-z", "--", ...pathspecs], {
+      cwd, env: cleanGitEnv(), maxBuffer: MAX_GIT_BUFFER_BYTES,
+    });
+    return stdout.split("\0").filter(Boolean);
+  } catch (e) {
+    if (e instanceof BridgeError) throw e;
+    throw new BridgeError("GIT_FAILED", `could not list the files to stage: ${(e as NodeJS.ErrnoException).code ?? "git failed"}`);
+  }
+}
+
 export async function gitRead(root: string, input: GitReadInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
   guardWord(action, "action");
   if (!READ_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `read action "${action}" is not supported`);
-  if (input.check && action !== "diff") throw new BridgeError("GIT_BLOCKED", "check requires diff");
+  rejectUnusedParams(input, READ_PARAMS[input.action], action);
   if (input.ref !== undefined) guardWord(input.ref, "ref");
 
   const cwd = resolveExistingDir(root, input.cwd, false);
@@ -398,8 +444,10 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
     }
     case "worktree_list":
       return git(cwd, ["worktree", "list"]);
-    case "status":
-      return git(cwd, ["status", "--short", "--branch"]);
+    case "status": {
+      const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
+      return git(cwd, ["status", "--short", "--branch", ...(rels.length ? ["--", ...rels] : [])]);
+    }
     case "diff": {
       if (input.check && input.stat_only) throw new BridgeError("GIT_BLOCKED", "choose check or stat_only");
       const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
@@ -416,11 +464,11 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
             env: cleanGitEnv(),
             maxBuffer: MAX_GIT_BUFFER_BYTES,
           });
-          return { ok: true, ...formatGitOutput(stdout, stderr, false) };
+          return { ok: true, ...formatGitOutput(stdout, stderr) };
         } catch (e) {
           const err = e as { code?: number | string; stdout?: string; stderr?: string; message: string };
           if (err.code === 2) {
-            return { ok: false, ...formatGitOutput(err.stdout ?? "", err.stderr ?? "", false) };
+            return { ok: false, ...formatGitOutput(err.stdout ?? "", err.stderr ?? "") };
           }
           throw new BridgeError("GIT_FAILED", formatGitErrorDetail(err.stderr || err.stdout || err.message));
         }
@@ -429,12 +477,15 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
     }
     case "log": {
       const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
-      return git(cwd, ["log", "--oneline", "-n", String(limit), ...(input.ref ? [input.ref] : [])]);
+      const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
+      return git(cwd, ["log", "--oneline", ...(input.stat_only ? ["--stat"] : []), "-n", String(limit), ...(input.ref ? [input.ref] : []), ...(rels.length ? ["--", ...rels] : [])]);
     }
     case "show": {
       const args = ["show", "--stat"];
       if (!input.stat_only) args.push("--patch");
       args.push(input.ref || "HEAD");
+      const rels = resolveTargetPaths(cwd, input.paths, { write: false, allowRootDot: true });
+      if (rels.length) args.push("--", ...rels);
       return git(cwd, args);
     }
   }
@@ -442,10 +493,9 @@ export async function gitRead(root: string, input: GitReadInput, pushPrefixes = 
 
 export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes = DEFAULT_PUSH_PREFIXES) {
   const action = input.action as string;
-  if (input.update_tracked && action !== "add") throw new BridgeError("GIT_BLOCKED", "update_tracked requires add");
-  if (input.rebase_op !== undefined && action !== "rebase") throw new BridgeError("GIT_BLOCKED", "rebase_op requires rebase");
   if (!WRITE_ACTIONS.has(action)) throw new BridgeError("GIT_BLOCKED", `write action "${action}" is not supported`);
   if (!input.cwd) throw new BridgeError("PATH_INVALID", 'cwd is required for git_write (pass "." for the workspace root or a worktree path like ".worktrees/feat")');
+  rejectUnusedParams(input, WRITE_PARAMS[input.action], action);
   if (input.ref !== undefined) guardWord(input.ref, "ref");
 
   const realRoot = fs.realpathSync.native(root);
@@ -454,7 +504,7 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
     case "fetch": {
       const dir = resolveExistingDir(realRoot, input.cwd, true);
       const branch = input.branch;
-      if (!branch || input.ref || input.paths) throw new BridgeError("GIT_BLOCKED", "fetch requires one branch");
+      if (!branch) throw new BridgeError("GIT_BLOCKED", "fetch requires one branch");
       if (branch !== "main" && branch !== "master") validatePushBranch(branch, pushPrefixes);
       try {
         return await git(dir, ["fetch", "--quiet", "--no-tags", "--no-prune", "--no-recurse-submodules",
@@ -495,8 +545,11 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
         if (!paths.length) return formatGitOutput("", "");
         return git(dir, ["add", "-u", "--", ...paths], env);
       }
-      const rels = resolveTargetPaths(dir, input.paths, { write: true, allowRootDot: false });
+      const rels = resolveTargetPaths(dir, input.paths, { write: true, allowRootDot: true });
       if (rels.length === 0) throw new BridgeError("GIT_BLOCKED", "paths required for add");
+      // "." and directory pathspecs are fine, but every file they would stage goes through the path guard
+      // first, so a .env or *.pem can never be swept into the index. Same rule as update_tracked above.
+      for (const file of await filesGitWouldStage(dir, rels)) resolveSafe(dir, file, { write: true });
       return git(dir, ["add", "--", ...rels]);
     }
     case "commit": {
@@ -508,9 +561,7 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
     case "branch_delete": {
       const dir = resolveExistingDir(realRoot, input.cwd, true);
       const branch = input.branch;
-      if (!branch || input.ref !== undefined || input.paths !== undefined || input.message !== undefined) {
-        throw new BridgeError("GIT_BLOCKED", "branch_delete requires one branch");
-      }
+      if (!branch) throw new BridgeError("GIT_BLOCKED", "branch_delete requires one branch");
       validatePushBranch(branch, pushPrefixes);
       const ceiling = path.dirname(realRoot);
       const extraEnv: Record<string, string> = ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
@@ -522,9 +573,6 @@ export async function gitWrite(root: string, input: GitWriteInput, pushPrefixes 
       const op = input.rebase_op ?? "start";
       if (op !== "start" && op !== "continue" && op !== "abort") {
         throw new BridgeError("GIT_BLOCKED", `rebase_op "${op}" is not supported`);
-      }
-      if (input.branch !== undefined || input.paths !== undefined || input.message !== undefined) {
-        throw new BridgeError("GIT_BLOCKED", "rebase does not accept branch, paths, or message");
       }
       const ceiling = path.dirname(realRoot);
       const ceilingEnv: Record<string, string> = ceiling !== realRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
@@ -619,8 +667,8 @@ export async function listWorktrees(root: string) {
       const safe = resolveSafe(root, rel, { write: true });
       const branch = fields.find((f) => f.startsWith("branch "))?.slice(7).replace(/^refs\/heads\//, "");
       worktrees.push({
-        path: redactText(safe.rel || "."),
-        branch: branch ? redactText(branch) : null,
+        path: safe.rel || ".",
+        branch: branch || null,
         head: fields.find((f) => f.startsWith("HEAD "))?.slice(5) ?? null,
       });
     } catch (e) {

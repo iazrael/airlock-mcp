@@ -5,14 +5,16 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { BridgeError, resolveSafe } from "../security/pathGuard.js";
-import { StreamRedactor } from "../security/credentialPrivacy.js";
 import { DEFAULT_PUSH_PREFIXES, MAX_GIT_BUFFER_BYTES, MAX_GIT_OUTPUT_CHARS, prepareGitPush, validatePushBranch, validatePushPrefixes, type GitPushInput } from "../tools/gitTools.js";
 
 export { DEFAULT_PUSH_PREFIXES };
 
 const MAX_CONCURRENT = 3;
-export const MAX_WAIT_SECONDS = 30;
+// The client/proxy hop times out at 60s, so the cap stays just under it (Cloudflare's own limit is 100s);
+// 55s still halves the polling for test runs around 100s.
+export const MAX_WAIT_SECONDS = 55;
 const DEFAULT_GIT_PUSH_WAIT_S = 20;
 const MAX_LOG_BYTES = 32 * 1024 * 1024;
 const MAX_TAIL_READ_BYTES = 1024 * 1024;
@@ -36,7 +38,15 @@ const BLOCKED_BINARIES = new Set([
 const BLOCKED_GIT_ARGS = new Set(["remote", "fetch", "pull", "config", "-c"]);
 // gh carries the account's GitHub privileges; only the PR flow and inline issue comments are sanctioned
 const GH_ALLOWED = new Set(["create", "view", "list", "diff", "checks", "edit"]);
-const JOB_ENV_KEYS = new Set(["NODE_ENV", "TZ", "CI", "NO_COLOR", "FORCE_COLOR"]);
+// job_start.env may pass anything except what the clean room owns or what decides which code runs:
+// identity/home/path variables, the injected gh token, git's own knobs (GIT_* bypasses the blocked
+// -c/config surface), node's startup options and dynamic-loader injection.
+// Threat model: this list only blocks code injection and clean-room ownership from a single env key.
+// Interpreter path knobs (NODE_PATH, PYTHONPATH, ...) need a malicious file on disk first, which
+// job_start already allows by design; npm_config_* equals CLI flags npm scripts may pass anyway.
+const RESERVED_ENV_KEYS = new Set(["HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN", "NODE_OPTIONS"]);
+const RESERVED_ENV_PREFIXES = ["GIT_", "LD_", "DYLD_"];
+const isReservedEnvKey = (key: string) => RESERVED_ENV_KEYS.has(key) || RESERVED_ENV_PREFIXES.some((p) => key.startsWith(p));
 const KEEP_ENV = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"];
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
@@ -242,6 +252,7 @@ export function validateCommand(command: string, args: string[], pushPrefixes: s
  * Clean-room env: the real HOME is never handed out (it holds ~/.ssh keys and
  * ~/.config/gh/hosts.yml a prompt-injected job could read); it is redirected to the
  * job's private home directory, except for the sanctioned push shape.
+ * Colour and npm's update notice are off by default so log_tail spends its lines on real output.
  */
 export function jobEnv(policy: CommandPolicy, homeDir: string): Record<string, string> {
   const env: Record<string, string> = {};
@@ -249,8 +260,37 @@ export function jobEnv(policy: CommandPolicy, homeDir: string): Record<string, s
   if (!policy.keepHome) env.HOME = homeDir;
   if (policy.gh) env.GH_TOKEN = process.env.GH_TOKEN!;
   if (policy.git) env.GIT_TERMINAL_PROMPT = "0";
-  return env;
+  return { ...env, NO_COLOR: "1", FORCE_COLOR: "0", NPM_CONFIG_UPDATE_NOTIFIER: "false" };
 }
+
+// Runs npm scripts back to back inside one process group: the first failing step ends the job and the
+// rest are skipped. Spawned like any other job, so kill, timeout and reap apply unchanged. Step markers
+// go to stdout so they keep their order relative to the script output in the shared log.
+const SEQUENCE_RUNNER = `
+const { spawn } = require("node:child_process");
+const scripts = JSON.parse(process.argv[1]);
+const next = (i) => {
+  if (i === scripts.length) return;
+  const label = "npm run " + scripts[i];
+  process.stdout.write("[" + (i + 1) + "/" + scripts.length + "] " + label + "\\n", () => {
+    const child = spawn("npm", ["--prefix", ".", "run", scripts[i]], { stdio: "inherit" });
+    child.on("error", (e) => process.stdout.write(label + ": " + e.message + "\\n"));
+    child.on("close", (code, signal) => {
+      if (code === 0) return next(i + 1);
+      process.exitCode = code > 0 ? code : 1;
+      const rest = scripts.slice(i + 1);
+      const how = signal ? " exited with signal " + signal : code > 0 ? " exited with code " + code : " could not start";
+      if (rest.length) process.stdout.write(label + how + "; skipping " + rest.map((s) => "npm run " + s).join(", ") + "\\n");
+    });
+  });
+};
+next(0);
+`;
+
+// CSI (colour, cursor) and OSC (title, hyperlink) escape sequences never span lines, so a per-line drop is enough.
+// The OSC terminator is required: an unterminated sequence is left as-is instead of eating the rest of the line.
+const ANSI_RE = /\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g;
+const stripAnsi = (line: string) => line.replace(ANSI_RE, "");
 
 function buildDirNeedles(dir: string): string[] {
   const needles = [path.resolve(dir)];
@@ -391,6 +431,17 @@ export class JobManager {
     return this.startProcess(input, policy);
   }
 
+  /** Runs npm scripts one after another as a single job (one log, one exit code), stopping at the first failure. */
+  async startSequence(input: Omit<StartJobInput, "command" | "args" | "env">, scripts: string[]) {
+    const args = scripts.flatMap((s, i) => (i ? ["&&", "run", s] : ["run", s]));
+    return this.startProcess(
+      { ...input, command: "npm", args },
+      { keepHome: false, gh: false, git: false },
+      undefined, undefined,
+      { command: process.execPath, args: ["-e", SEQUENCE_RUNNER, JSON.stringify(scripts)] },
+    );
+  }
+
   async startGitPush(root: string, input: GitPushInput & { wait_seconds?: number }, project: string) {
     const push = prepareGitPush(root, input, this.pushPrefixes);
     const capture: GitPushCapture | undefined = input.wait_seconds === undefined
@@ -414,20 +465,26 @@ export class JobManager {
       throw new BridgeError("GIT_TIMEOUT", `git command timed out after ${push.timeoutS}s`);
     }
     if (capture.overflow) throw new BridgeError("GIT_FAILED", "git output exceeded maxBuffer");
+    // The fast path hands the captured output back directly, so it gets the same ANSI clean-up as job_log.
+    const clean = (text: string) => text.split("\n").map(stripAnsi).join("\n");
     if (result.status !== "completed") {
-      const detail = (stderr || stdout).trim() || "git command failed";
+      const detail = clean(stderr || stdout).trim() || "git command failed";
       throw new BridgeError("GIT_FAILED", detail + (truncated ? "...(truncated)" : ""));
     }
-    return { stdout, stderr, ...(truncated ? { truncated: true } : {}) };
+    return { stdout: clean(stdout), stderr: clean(stderr), ...(truncated ? { truncated: true } : {}) };
   }
 
   private async startProcess(
     input: StartJobInput, policy: CommandPolicy, gitEnv?: Record<string, string>, capture?: GitPushCapture,
+    runner?: { command: string; args: string[] },
   ) {
     const args = input.args ?? [];
     for (const [key, value] of Object.entries(input.env ?? {})) {
-      if (!JOB_ENV_KEYS.has(key) || typeof value !== "string" || value.length > 256 || value.includes("\0")) {
-        throw new BridgeError("ENV_NOT_ALLOWED", "job environment allows only NODE_ENV, TZ, CI, NO_COLOR and FORCE_COLOR with values up to 256 characters");
+      if (typeof value !== "string" || value.length > 256 || value.includes("\0")) {
+        throw new BridgeError("ENV_NOT_ALLOWED", `${key}: job environment values must be strings up to 256 characters`);
+      }
+      if (isReservedEnvKey(key)) {
+        throw new BridgeError("ENV_NOT_ALLOWED", `${key} is reserved for the clean room (reserved: HOME, USER, LOGNAME, SHELL, PATH, TMPDIR, GH_TOKEN, GITHUB_TOKEN, GIT_*, NODE_OPTIONS, LD_*, DYLD_*)`);
       }
     }
     const running = [...this.jobs.values()].filter((j) => j.status === "running").length;
@@ -462,7 +519,10 @@ export class JobManager {
     const useNice = process.platform !== "win32";
     // `--` stops `nice` from interpreting the command as a flag; same hook lockdown as git_read/git_write
     const gitArgs = policy.git ? ["-c", "core.hooksPath=/dev/null", ...args] : args;
-    const child = spawn(useNice ? "nice" : input.command, useNice ? ["-n", "19", "--", input.command, ...gitArgs] : gitArgs, {
+    // `runner` swaps what gets spawned while the job record keeps showing command/args (used by the script chain)
+    const command = runner?.command ?? input.command;
+    const spawnArgs = runner?.args ?? gitArgs;
+    const child = spawn(useNice ? "nice" : command, useNice ? ["-n", "19", "--", command, ...spawnArgs] : spawnArgs, {
       cwd: safeCwd.real,
       env,
       detached: true,
@@ -509,11 +569,11 @@ export class JobManager {
     };
     this.jobs.set(id, job);
 
-    // Stream-redact stdout & stderr independently before writing to disk so job.log never stores
-    // plaintext secrets, UTF-8 multibyte chunks cannot interleave, and cross-line redaction stays intact.
-    const stdoutRedactor = new StreamRedactor();
-    const stderrRedactor = new StreamRedactor();
-    const appendRedacted = (text: string, channel: OutputChannel) => {
+    // Decode stdout & stderr independently so a UTF-8 sequence split across chunks never turns into
+    // replacement characters; the output itself is persisted verbatim.
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    const appendOutput = (text: string, channel: OutputChannel) => {
       if (!text) return;
       if (capture?.keepOutput) {
         const room = MAX_GIT_OUTPUT_CHARS - capture[channel].length;
@@ -528,21 +588,21 @@ export class JobManager {
       job.logBytes += part.length;
       if (buf.length > room) job.logCapReached = true;
     };
-    const readOutput = (channel: OutputChannel, redactor: StreamRedactor, buf: Buffer) => {
+    const readOutput = (channel: OutputChannel, decoder: StringDecoder, buf: Buffer) => {
       if (job.status !== "running" || capture?.overflow) return;
       if (capture) {
         capture.bytes[channel] += buf.length;
         if (capture.bytes[channel] > MAX_GIT_BUFFER_BYTES) {
           capture.overflow = true;
-          appendRedacted("git output exceeded maxBuffer\n", "stderr");
+          appendOutput("git output exceeded maxBuffer\n", "stderr");
           void this.killGroup(job);
           return;
         }
       }
-      appendRedacted(redactor.feed(buf), channel);
+      appendOutput(decoder.write(buf), channel);
     };
-    child.stdout!.on("data", (buf: Buffer) => readOutput("stdout", stdoutRedactor, buf));
-    child.stderr!.on("data", (buf: Buffer) => readOutput("stderr", stderrRedactor, buf));
+    child.stdout!.on("data", (buf: Buffer) => readOutput("stdout", stdoutDecoder, buf));
+    child.stderr!.on("data", (buf: Buffer) => readOutput("stderr", stderrDecoder, buf));
 
     const timer = setTimeout(() => {
       job.timedOut = true;
@@ -555,10 +615,10 @@ export class JobManager {
       clearTimeout(timer);
       if (exitFallback) clearTimeout(exitFallback);
       if (!capture?.overflow) {
-        appendRedacted(stdoutRedactor.end(), "stdout");
-        appendRedacted(stderrRedactor.end(), "stderr");
+        appendOutput(stdoutDecoder.end(), "stdout");
+        appendOutput(stderrDecoder.end(), "stderr");
       }
-      if (err) appendRedacted(`spawn error: ${err.message}\n`, "stderr");
+      if (err) appendOutput(`spawn error: ${err.message}\n`, "stderr");
       job.exitCode = code;
       job.signal = signal;
       job.endedAt = Date.now();
@@ -759,12 +819,13 @@ export class JobManager {
       for await (const text of reader) {
         const line = ++result.total_lines;
         if (result.next_line !== null || line < Math.max(1, from - context)) continue;
-        const entry = { line, text: text.slice(0, 4096), clipped: text.length > 4096 };
+        const clean = stripAnsi(text);
+        const entry = { line, text: clean.slice(0, 4096), clipped: clean.length > 4096 };
         if (pattern) {
           batch.push(entry);
           if (batch.length === 128) await matchBatch();
         } else {
-          record(entry, !needle || (insensitive ? text.toLowerCase() : text).includes(needle));
+          record(entry, !needle || (insensitive ? clean.toLowerCase() : clean).includes(needle));
         }
       }
       if (pattern && batch.length) await matchBatch();
@@ -789,7 +850,7 @@ export class JobManager {
       const readTruncated = size > len;
       const buf = Buffer.alloc(len);
       fs.readSync(fd, buf, 0, len, size - len);
-      // job.log is already stream-redacted at write time; drop any partial first line when seeking mid-file
+      // job.log is raw output; drop any partial first line when seeking mid-file and ANSI escapes per returned line
       let text = buf.toString("utf8");
       if (readTruncated) {
         const nl = text.indexOf("\n");
@@ -798,7 +859,7 @@ export class JobManager {
       const allLines = text.split("\n");
       if (allLines.length > 1 && allLines[allLines.length - 1] === "") allLines.pop();
       const lineTruncated = allLines.length > lines;
-      const slice = lineTruncated ? allLines.slice(-lines) : allLines;
+      const slice = (lineTruncated ? allLines.slice(-lines) : allLines).map(stripAnsi);
       return { text: slice.join("\n").trimEnd(), truncated: readTruncated || lineTruncated };
     } finally {
       fs.closeSync(fd);
