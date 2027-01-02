@@ -327,7 +327,10 @@ export async function runCli(
         e.project ? `project=${e.project}` : "",
         srcStr ? `src=${srcStr}` : "",
         e.mode ? `mode=${e.mode}` : "",
+        e.grantType ? `grantType=${e.grantType}` : "",
         e.verifiedBy ? `verifiedBy=${e.verifiedBy}` : "",
+        e.replayed ? "replayed=true" : "",
+        e.error ? `error=${e.error}` : "",
         e.reason ? `reason=${e.reason}` : "",
         e.closedSessions !== undefined ? `closedSessions=${e.closedSessions}` : "",
       ].filter(Boolean).join(" ");

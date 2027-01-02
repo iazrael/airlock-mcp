@@ -5,12 +5,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { decodeBase32, verifyTotp } from "./totp.js";
 
 export const ACCESS_TTL_S = 1800;
+export const OFFLINE_ACCESS_TTL_S = 8 * 3600;
 export const GRANT_IDLE_TTL_MS = 30 * 24 * 3600 * 1000;
 export const GRANT_MAX_TTL_MS = 90 * 24 * 3600 * 1000;
 export const APPROVE_CODE_TTL_MS = 5 * 60 * 1000;
 const GRANT_RETENTION_MS = 90 * 24 * 3600 * 1000;
 const CODE_TTL_MS = 300_000;
-const GRACE_MS = 120_000;
+const REPLAY_MIN_ACCESS_REMAINING_S = 60;
 const AUTHZ_RATE_WINDOW_MS = 10 * 60 * 1000;
 const AUTHZ_RATE_MAX_FAILS = 5;
 const MAX_PENDING_APPROVE_CODES = 10;
@@ -136,8 +137,22 @@ interface Store {
   failedAuthzAttempts?: number[];
 }
 
+export type AccessTokenFailureReason =
+  | "missing_token"
+  | "unknown_token"
+  | "token_expired"
+  | "resource_mismatch"
+  | "insufficient_scope"
+  | "grant_not_found"
+  | "grant_revoked"
+  | "grant_expired";
+
+export type AccessTokenVerification =
+  | { ok: true; token: AccessToken }
+  | { ok: false; reason: AccessTokenFailureReason; clientId?: string; client?: string; grantId?: string };
+
 export type OAuthAuditEvent =
-  | { event: "oauth.register"; clientId: string; client: string; redirectUris: string[]; grantTypes: GrantType[] }
+  | { event: "oauth.register"; clientId: string; client: string; redirectUris: string[]; grantTypes: GrantType[]; src?: Record<string, string> }
   | {
       event: "oauth.grant_created";
       grantId: string;
@@ -148,9 +163,28 @@ export type OAuthAuditEvent =
       verifiedBy: DeployerVerificationMethod;
       scope: string;
       maxExpiresAt: string;
+      src?: Record<string, string>;
     }
-  | { event: "oauth.token_refreshed"; grantId: string; clientId: string; client: string; idleExpiresAt: string }
-  | { event: "oauth.authz_denied"; clientId: string; client: string; reason: "invalid_code" | "rate_limited" | "deployer_auth_required" };
+  | {
+      event: "oauth.token_refreshed";
+      grantId: string;
+      clientId: string;
+      client: string;
+      idleExpiresAt: string;
+      replayed?: boolean;
+      src?: Record<string, string>;
+    }
+  | {
+      event: "oauth.token_failed";
+      grantType: string;
+      error: string;
+      reason: string;
+      clientId?: string;
+      client?: string;
+      grantId?: string;
+      src?: Record<string, string>;
+    }
+  | { event: "oauth.authz_denied"; clientId: string; client: string; reason: "invalid_code" | "rate_limited" | "deployer_auth_required"; src?: Record<string, string> };
 
 export interface OAuthOptions {
   baseUrl: string; // e.g. https://bridge.example.com
@@ -172,6 +206,9 @@ function safeEq(a: string, b: string): boolean {
 }
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const fmtDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+function ownGet<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
 
 class HttpError extends Error {
   constructor(public status: number, public body: Record<string, unknown>) { super(String(body.error)); }
@@ -269,13 +306,19 @@ export class OAuthServer {
     for (const [k, v] of Object.entries(this.store.authorizationRequests)) if (v.expiresAt < t) delete this.store.authorizationRequests[k];
     for (const [k, v] of Object.entries(this.store.authCodes)) if (v.expiresAt < t) delete this.store.authCodes[k];
     for (const [k, v] of Object.entries(this.store.accessTokens)) {
-      const grant = v.grantId ? this.store.grants[v.grantId] : undefined;
+      const grant = v.grantId ? ownGet(this.store.grants, v.grantId) : undefined;
       if (v.expiresAt < t || (v.grantId && (!grant || grant.revokedAt !== undefined))) delete this.store.accessTokens[k];
     }
     for (const [k, v] of Object.entries(this.store.refreshTokens)) {
-      const grant = v.grantId ? this.store.grants[v.grantId] : undefined;
-      const graceEnd = v.rotationGrace ? Date.parse(v.rotationGrace.rotatedAt) + GRACE_MS : 0;
-      if (v.expiresAt < t || (v.used && graceEnd < t) || (v.grantId && (!grant || grant.revokedAt !== undefined))) {
+      const grant = v.grantId ? ownGet(this.store.grants, v.grantId) : undefined;
+      const grantInactive = Boolean(
+        v.grantId && (!grant || grant.revokedAt !== undefined || t >= Math.min(grant.idleExpiresAt, grant.maxExpiresAt)),
+      );
+      const nextRt = v.rotationGrace ? ownGet(this.store.refreshTokens, v.rotationGrace.refreshToken) : undefined;
+      const predecessorActive = Boolean(
+        nextRt && !nextRt.used && !nextRt.revoked && nextRt.grantId === v.grantId && nextRt.expiresAt > t,
+      );
+      if (v.expiresAt <= t || (v.used && !predecessorActive) || grantInactive) {
         delete this.store.refreshTokens[k];
       }
     }
@@ -301,7 +344,7 @@ export class OAuthServer {
   }
 
   private toGrantSummary(g: Grant, t = this.now()): GrantSummary {
-    const client = this.store.clients[g.clientId];
+    const client = ownGet(this.store.clients, g.clientId);
     return {
       grantId: g.grantId,
       clientId: g.clientId,
@@ -322,23 +365,39 @@ export class OAuthServer {
     };
   }
 
-  /** Returns the token record if valid for /mcp, else null. */
-  verifyAccessToken(token: string): AccessToken | null {
+  /** Returns detailed verification outcome for /mcp auditing (never includes raw token). */
+  verifyAccessTokenDetailed(token: string): AccessTokenVerification {
+    if (!token) return { ok: false, reason: "missing_token" };
     const t = this.now();
-    const rec = this.store.accessTokens[token];
-    if (!rec || rec.expiresAt <= t || rec.resource !== this.resource) return null;
-    if (!rec.scope.split(" ").includes("bridge:mcp")) return null;
+    const rec = ownGet(this.store.accessTokens, token);
+    if (!rec) return { ok: false, reason: "unknown_token" };
+    const meta = {
+      clientId: rec.clientId,
+      client: this.clientLabel(rec.clientId),
+      ...(rec.grantId ? { grantId: rec.grantId } : {}),
+    };
+    if (rec.expiresAt <= t) return { ok: false, reason: "token_expired", ...meta };
+    if (rec.resource !== this.resource) return { ok: false, reason: "resource_mismatch", ...meta };
+    if (!rec.scope.split(" ").includes("bridge:mcp")) return { ok: false, reason: "insufficient_scope", ...meta };
     if (rec.grantId) {
-      const grant = this.store.grants[rec.grantId];
-      if (!grant || grant.revokedAt !== undefined || t >= Math.min(grant.idleExpiresAt, grant.maxExpiresAt)) return null;
+      const grant = ownGet(this.store.grants, rec.grantId);
+      if (!grant) return { ok: false, reason: "grant_not_found", ...meta };
+      if (grant.revokedAt !== undefined) return { ok: false, reason: "grant_revoked", ...meta };
+      if (t >= Math.min(grant.idleExpiresAt, grant.maxExpiresAt)) return { ok: false, reason: "grant_expired", ...meta };
       grant.lastUsedAt = t;
     }
-    return rec;
+    return { ok: true, token: rec };
+  }
+
+  /** Returns the token record if valid for /mcp, else null. */
+  verifyAccessToken(token: string): AccessToken | null {
+    const res = this.verifyAccessTokenDetailed(token);
+    return res.ok ? res.token : null;
   }
 
   /** Token 校验之外的短身份标签：优先 DCR 自报的 client_name，退化为 clientId 前 8 位 */
   clientLabel(clientId: string): string {
-    return this.store.clients[clientId]?.clientName ?? clientId.slice(0, 8);
+    return ownGet(this.store.clients, clientId)?.clientName ?? clientId.slice(0, 8);
   }
 
   listGrants(opts: { includeInactive?: boolean } = {}): GrantSummary[] {
@@ -350,7 +409,7 @@ export class OAuthServer {
   }
 
   getGrant(grantId: string): GrantSummary | null {
-    const g = this.store.grants[grantId];
+    const g = ownGet(this.store.grants, grantId);
     return g ? this.toGrantSummary(g) : null;
   }
 
@@ -379,7 +438,7 @@ export class OAuthServer {
 
   /** 撤销单条授权并清理关联凭证（含刷新宽限窗） */
   revokeGrant(grantId: string): { revoked: boolean; alreadyRevoked?: boolean; grant?: GrantSummary } {
-    const g = this.store.grants[grantId];
+    const g = ownGet(this.store.grants, grantId);
     if (!g) return { revoked: false };
     if (g.revokedAt !== undefined) return { revoked: false, alreadyRevoked: true, grant: this.toGrantSummary(g) };
     g.revokedAt = this.now();
@@ -391,7 +450,7 @@ export class OAuthServer {
   }
 
   /** Handles OAuth routes. Returns false if the URL is not an OAuth route. */
-  async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  async handle(req: IncomingMessage, res: ServerResponse, url: URL, src?: Record<string, string>): Promise<boolean> {
     const m = req.method;
     const wk = "/.well-known/";
     const p = url.pathname;
@@ -401,10 +460,10 @@ export class OAuthServer {
     try {
       if (isPrm && m === "GET") return this.json(res, 200, this.protectedResource());
       if (isAsm && m === "GET") return this.json(res, 200, this.serverMetadata());
-      if (sub === "/oauth/register" && m === "POST") return this.json(res, 201, this.register(await readJson(req)));
+      if (sub === "/oauth/register" && m === "POST") return this.json(res, 201, this.register(await readJson(req), src));
       if (sub === "/oauth/authorize" && m === "GET") return this.authorizeGet(req, res, url);
-      if (sub === "/oauth/authorize" && m === "POST") return this.authorizePost(req, res);
-      if (sub === "/oauth/token" && m === "POST") return this.json(res, 200, this.token(req, await readBody(req)));
+      if (sub === "/oauth/authorize" && m === "POST") return this.authorizePost(req, res, src);
+      if (sub === "/oauth/token" && m === "POST") return this.json(res, 200, this.token(req, await readBody(req), src));
       return false;
     } catch (e) {
       if (e instanceof HttpError) return this.json(res, e.status, e.body);
@@ -466,7 +525,7 @@ export class OAuthServer {
     return unique;
   }
 
-  private register(body: Record<string, unknown>) {
+  private register(body: Record<string, unknown>, src?: Record<string, string>) {
     const uris = body.redirect_uris;
     if (!Array.isArray(uris) || uris.length === 0 || !uris.every((u) => typeof u === "string" && validRedirect(u))) {
       throw oerr(400, "invalid_redirect_uri", "redirect_uris must be https (or loopback http) URLs");
@@ -495,6 +554,7 @@ export class OAuthServer {
       client: this.clientLabel(client.clientId),
       redirectUris: client.redirectUris,
       grantTypes: client.grantTypes,
+      ...(src ? { src } : {}),
     });
     return {
       client_id: client.clientId,
@@ -513,7 +573,7 @@ export class OAuthServer {
 
   private authorizeGet(_req: IncomingMessage, res: ServerResponse, url: URL): true {
     const q = url.searchParams;
-    const client = this.store.clients[q.get("client_id") ?? ""];
+    const client = ownGet(this.store.clients, q.get("client_id") ?? "");
     const redirectUri = q.get("redirect_uri") ?? "";
     // Without a trusted client + redirect_uri we must not redirect: show the error instead.
     if (!client || !client.redirectUris.includes(redirectUri)) return this.html(res, 400, "<h1>Invalid client or redirect_uri</h1>");
@@ -586,21 +646,22 @@ ${deployerInput}
     });
   }
 
-  private async authorizePost(req: IncomingMessage, res: ServerResponse): Promise<true> {
+  private async authorizePost(req: IncomingMessage, res: ServerResponse, src?: Record<string, string>): Promise<true> {
     const form = await readBody(req);
-    const ar = this.store.authorizationRequests[String(form.request_id ?? "")];
+    const reqId = String(form.request_id ?? "");
+    const ar = ownGet(this.store.authorizationRequests, reqId);
     const cookie = /(?:^|;\s*)bridge_authz=([^;]+)/.exec(req.headers.cookie ?? "")?.[1] ?? "";
     const t = this.now();
     if (!ar || ar.expiresAt < t || !safeEq(ar.csrf, String(form.csrf ?? "")) || !safeEq(ar.browserToken, cookie)) {
       return this.html(res, 400, "<h1>Request expired or invalid</h1>");
     }
-    delete this.store.authorizationRequests[String(form.request_id)];
+    delete this.store.authorizationRequests[reqId];
     const clearCookie = { "Set-Cookie": `bridge_authz=; HttpOnly; Secure; SameSite=Strict; Path=${this.prefix}/oauth/authorize; Max-Age=0` };
     const redirect = new URL(ar.redirectUri);
     if (form.decision !== "approve") {
       redirect.searchParams.set("error", "access_denied");
     } else {
-      const client = this.store.clients[ar.clientId];
+      const client = ownGet(this.store.clients, ar.clientId);
       const canOffline = Boolean(client?.grantTypes.includes("refresh_token"));
       const wantOffline = canOffline && form.remember === "1";
       const rawCode = typeof form.deployer_code === "string" ? form.deployer_code.trim() : "";
@@ -615,6 +676,7 @@ ${deployerInput}
             clientId: ar.clientId,
             client: this.clientLabel(ar.clientId),
             reason: "deployer_auth_required",
+            ...(src ? { src } : {}),
           });
           return this.html(res, 400, "<h1>Deployer verification required</h1><p>A valid TOTP or local approve code is required.</p>", clearCookie);
         }
@@ -629,6 +691,7 @@ ${deployerInput}
               clientId: ar.clientId,
               client: this.clientLabel(ar.clientId),
               reason: "rate_limited",
+              ...(src ? { src } : {}),
             });
             return this.html(res, 429, "<h1>Too many failed verification attempts</h1><p>Please wait 10 minutes before retrying.</p>", clearCookie);
           }
@@ -644,6 +707,7 @@ ${deployerInput}
               clientId: ar.clientId,
               client: this.clientLabel(ar.clientId),
               reason: "invalid_code",
+              ...(src ? { src } : {}),
             });
             return this.html(res, 400, "<h1>Invalid or expired verification code</h1>", clearCookie);
           }
@@ -694,6 +758,7 @@ ${deployerInput}
         verifiedBy,
         scope: grant.scope,
         maxExpiresAt: new Date(grant.maxExpiresAt).toISOString(),
+        ...(src ? { src } : {}),
       });
     }
     if (ar.state) redirect.searchParams.set("state", ar.state);
@@ -721,10 +786,35 @@ ${deployerInput}
 
   // ---- /oauth/token ----
 
-  private authenticateClient(req: IncomingMessage, form: Record<string, unknown>): Client {
+  private failToken(
+    grantType: string,
+    status: number,
+    error: string,
+    reason: string,
+    meta: { clientId?: string; client?: string; grantId?: string; src?: Record<string, string>; description?: string } = {},
+  ): never {
+    this.onAudit?.({
+      event: "oauth.token_failed",
+      grantType,
+      error,
+      reason,
+      ...(meta.clientId ? { clientId: meta.clientId } : {}),
+      ...(meta.client ? { client: meta.client } : {}),
+      ...(meta.grantId ? { grantId: meta.grantId } : {}),
+      ...(meta.src ? { src: meta.src } : {}),
+    });
+    throw oerr(status, error, meta.description);
+  }
+
+  private authenticateClient(req: IncomingMessage, form: Record<string, unknown>, grantType: string, src?: Record<string, string>): Client {
     const basic = req.headers.authorization?.startsWith("Basic ") ? req.headers.authorization.slice(6) : undefined;
     const bodySecret = typeof form.client_secret === "string" && form.client_secret !== "" ? form.client_secret : undefined;
-    if (basic && bodySecret) throw oerr(400, "invalid_request", "use only one client authentication method");
+    if (basic && bodySecret) {
+      this.failToken(grantType, 400, "invalid_request", "multiple_client_auth", {
+        src,
+        description: "use only one client authentication method",
+      });
+    }
     let id = typeof form.client_id === "string" ? form.client_id : "";
     let secret = bodySecret;
     if (basic) {
@@ -732,17 +822,29 @@ ${deployerInput}
       id = decodeURIComponent(bid ?? "");
       secret = decodeURIComponent(rest.join(":"));
     }
-    const client = this.store.clients[id];
-    if (!client) throw oerr(401, "invalid_client");
+    const client = ownGet(this.store.clients, id);
+    if (!client) {
+      this.failToken(grantType, 401, "invalid_client", "unknown_client", {
+        ...(id ? { client: id.slice(0, 8) } : {}),
+        src,
+      });
+    }
     if (client.authMethod !== "none") {
-      if (!secret || !client.clientSecret || !safeEq(client.clientSecret, secret)) throw oerr(401, "invalid_client");
+      if (!secret || !client.clientSecret || !safeEq(client.clientSecret, secret)) {
+        this.failToken(grantType, 401, "invalid_client", "invalid_client_secret", {
+          clientId: client.clientId,
+          client: this.clientLabel(client.clientId),
+          src,
+        });
+      }
     }
     return client;
   }
 
-  private issueForGrant(grant: Grant, t: number): { accessToken: string; refreshToken?: string; expiresIn: number; accessExpiresAt: number } {
+  private issueAccessForGrant(grant: Grant, t: number): { accessToken: string; expiresIn: number; accessExpiresAt: number; grantExpiry: number } {
     const grantExpiry = Math.min(grant.idleExpiresAt, grant.maxExpiresAt);
-    const accessExpiresAt = Math.min(t + ACCESS_TTL_S * 1000, grantExpiry);
+    const ttlS = grant.offlineAllowed ? OFFLINE_ACCESS_TTL_S : ACCESS_TTL_S;
+    const accessExpiresAt = Math.min(t + ttlS * 1000, grantExpiry);
     const expiresIn = Math.max(1, Math.ceil((accessExpiresAt - t) / 1000));
     const accessToken = b64u();
     this.store.accessTokens[accessToken] = {
@@ -752,6 +854,11 @@ ${deployerInput}
       resource: grant.resource,
       expiresAt: accessExpiresAt,
     };
+    return { accessToken, expiresIn, accessExpiresAt, grantExpiry };
+  }
+
+  private issueForGrant(grant: Grant, t: number): { accessToken: string; refreshToken?: string; expiresIn: number; accessExpiresAt: number } {
+    const { accessToken, expiresIn, accessExpiresAt, grantExpiry } = this.issueAccessForGrant(grant, t);
     if (!grant.offlineAllowed) {
       return { accessToken, expiresIn, accessExpiresAt };
     }
@@ -768,10 +875,12 @@ ${deployerInput}
     return { accessToken, refreshToken, expiresIn, accessExpiresAt };
   }
 
-  private token(req: IncomingMessage, form: Record<string, unknown>) {
-    const client = this.authenticateClient(req, form);
+  private token(req: IncomingMessage, form: Record<string, unknown>, src?: Record<string, string>) {
+    const grantType = typeof form.grant_type === "string" && form.grant_type ? form.grant_type.slice(0, 64) : "missing";
+    const client = this.authenticateClient(req, form, grantType, src);
+    const clientMeta = { clientId: client.clientId, client: this.clientLabel(client.clientId), src };
     const resourceParam = typeof form.resource === "string" && form.resource ? form.resource : this.resource;
-    if (resourceParam !== this.resource) throw oerr(400, "invalid_target");
+    if (resourceParam !== this.resource) this.failToken(grantType, 400, "invalid_target", "resource_mismatch", clientMeta);
     const respond = (access_token: string, expires_in: number, scope: string, refresh_token?: string) => ({
       access_token,
       token_type: "Bearer",
@@ -783,23 +892,48 @@ ${deployerInput}
     const t = this.now();
 
     if (form.grant_type === "authorization_code") {
-      const code = this.store.authCodes[String(form.code ?? "")];
-      if (!code || code.used || code.expiresAt < t || code.clientId !== client.clientId) throw oerr(400, "invalid_grant");
+      const rawCode = String(form.code ?? "");
+      const code = ownGet(this.store.authCodes, rawCode);
+      if (!code || code.used || code.expiresAt < t || code.clientId !== client.clientId) {
+        this.failToken(grantType, 400, "invalid_grant", "invalid_auth_code", {
+          ...clientMeta,
+          ...(code?.grantId ? { grantId: code.grantId } : {}),
+        });
+      }
       code.used = true;
-      delete this.store.authCodes[String(form.code)];
+      delete this.store.authCodes[rawCode];
       const verifier = String(form.code_verifier ?? "");
-      if (!verifier || !safeEq(sha256b64u(verifier), code.codeChallenge)) { this.save(); throw oerr(400, "invalid_grant", "PKCE verification failed"); }
-      if (form.redirect_uri !== undefined && form.redirect_uri !== code.redirectUri) { this.save(); throw oerr(400, "invalid_grant"); }
-      if (code.resource !== resourceParam) { this.save(); throw oerr(400, "invalid_grant"); }
-      const grant = this.store.grants[code.grantId];
-      if (!grant || grant.revokedAt !== undefined) { this.save(); throw oerr(400, "invalid_grant"); }
+      if (!verifier || !safeEq(sha256b64u(verifier), code.codeChallenge)) {
+        this.save();
+        this.failToken(grantType, 400, "invalid_grant", "pkce_failed", {
+          ...clientMeta,
+          grantId: code.grantId,
+          description: "PKCE verification failed",
+        });
+      }
+      if (form.redirect_uri !== undefined && form.redirect_uri !== code.redirectUri) {
+        this.save();
+        this.failToken(grantType, 400, "invalid_grant", "redirect_uri_mismatch", { ...clientMeta, grantId: code.grantId });
+      }
+      if (code.resource !== resourceParam) {
+        this.save();
+        this.failToken(grantType, 400, "invalid_grant", "code_resource_mismatch", { ...clientMeta, grantId: code.grantId });
+      }
+      const grant = ownGet(this.store.grants, code.grantId);
+      if (!grant || grant.revokedAt !== undefined) {
+        this.save();
+        this.failToken(grantType, 400, "invalid_grant", grant ? "grant_revoked" : "grant_not_found", {
+          ...clientMeta,
+          grantId: code.grantId,
+        });
+      }
       grant.lastUsedAt = t;
       if (!grant.offlineAllowed) {
         grant.idleExpiresAt = t + ACCESS_TTL_S * 1000;
         grant.maxExpiresAt = t + ACCESS_TTL_S * 1000;
       } else if (t >= Math.min(grant.idleExpiresAt, grant.maxExpiresAt)) {
         this.save();
-        throw oerr(400, "invalid_grant");
+        this.failToken(grantType, 400, "invalid_grant", "grant_expired", { ...clientMeta, grantId: grant.grantId });
       }
       const issued = this.issueForGrant(grant, t);
       this.save();
@@ -807,31 +941,98 @@ ${deployerInput}
     }
 
     if (form.grant_type === "refresh_token") {
-      if (!client.grantTypes.includes("refresh_token")) throw oerr(400, "unauthorized_client");
-      const old = this.store.refreshTokens[String(form.refresh_token ?? "")];
-      if (!old || old.clientId !== client.clientId || old.resource !== resourceParam || old.expiresAt <= t) throw oerr(400, "invalid_grant");
-      // 旧数据没有 grantId 或无离线同意记录：不替用户同意，引导重新授权
-      if (!old.grantId) throw oerr(400, "invalid_grant");
-      const grant = this.store.grants[old.grantId];
-      if (!grant || grant.revokedAt !== undefined || !grant.offlineAllowed || grant.clientId !== client.clientId || grant.resource !== resourceParam) {
-        throw oerr(400, "invalid_grant");
+      if (!client.grantTypes.includes("refresh_token")) {
+        this.failToken(grantType, 400, "unauthorized_client", "refresh_not_allowed", clientMeta);
       }
-      if (t >= Math.min(grant.idleExpiresAt, grant.maxExpiresAt)) throw oerr(400, "invalid_grant");
+      const rawRt = String(form.refresh_token ?? "");
+      const old = ownGet(this.store.refreshTokens, rawRt);
+      if (!old) this.failToken(grantType, 400, "invalid_grant", "unknown_refresh_token", clientMeta);
+      if (old.clientId !== client.clientId) {
+        this.failToken(grantType, 400, "invalid_grant", "client_mismatch", { ...clientMeta, ...(old.grantId ? { grantId: old.grantId } : {}) });
+      }
+      if (old.resource !== resourceParam) {
+        this.failToken(grantType, 400, "invalid_grant", "resource_mismatch", { ...clientMeta, ...(old.grantId ? { grantId: old.grantId } : {}) });
+      }
+      if (old.expiresAt <= t) {
+        this.failToken(grantType, 400, "invalid_grant", "refresh_token_expired", { ...clientMeta, ...(old.grantId ? { grantId: old.grantId } : {}) });
+      }
+      // 旧数据没有 grantId 或无离线同意记录：不替用户同意，引导重新授权
+      if (!old.grantId) this.failToken(grantType, 400, "invalid_grant", "legacy_refresh_token", clientMeta);
+      const grant = ownGet(this.store.grants, old.grantId);
+      if (!grant) this.failToken(grantType, 400, "invalid_grant", "grant_not_found", { ...clientMeta, grantId: old.grantId });
+      if (grant.revokedAt !== undefined) this.failToken(grantType, 400, "invalid_grant", "grant_revoked", { ...clientMeta, grantId: grant.grantId });
+      if (!grant.offlineAllowed) this.failToken(grantType, 400, "invalid_grant", "offline_not_allowed", { ...clientMeta, grantId: grant.grantId });
+      if (grant.clientId !== client.clientId) this.failToken(grantType, 400, "invalid_grant", "client_mismatch", { ...clientMeta, grantId: grant.grantId });
+      if (grant.resource !== resourceParam) this.failToken(grantType, 400, "invalid_grant", "resource_mismatch", { ...clientMeta, grantId: grant.grantId });
+      if (t >= Math.min(grant.idleExpiresAt, grant.maxExpiresAt)) {
+        this.failToken(grantType, 400, "invalid_grant", "grant_expired", { ...clientMeta, grantId: grant.grantId });
+      }
 
       if (old.used || old.revoked) {
         const g = old.rotationGrace;
-        if (g && t - Date.parse(g.rotatedAt) <= GRACE_MS) {
-          const remaining = Math.ceil((Math.min(g.accessTokenExpiresAt, grant.idleExpiresAt, grant.maxExpiresAt) - t) / 1000);
-          if (remaining > 0) return respond(g.accessToken, remaining, grant.scope, g.refreshToken);
+        const nextRt = g ? ownGet(this.store.refreshTokens, g.refreshToken) : undefined;
+        // 旧 refresh_token 保留到新 refresh_token 真正被消费前：响应丢包或并发重放可幂等恢复，避免新旧失步掉线
+        if (g && nextRt && !nextRt.used && !nextRt.revoked && nextRt.grantId === grant.grantId && nextRt.expiresAt > t) {
+          grant.lastUsedAt = t;
+          const existingAt = ownGet(this.store.accessTokens, g.accessToken);
+          const grantExpiry = Math.min(grant.idleExpiresAt, grant.maxExpiresAt);
+          const remaining = existingAt
+            ? Math.ceil((Math.min(g.accessTokenExpiresAt, grantExpiry) - t) / 1000)
+            : 0;
+          // 临近 90 天上限最后 60 秒若原 access_token 已顶到 maxExpiresAt，直接复用避免无收益打断在途请求
+          if (existingAt && remaining > 0 && (remaining > REPLAY_MIN_ACCESS_REMAINING_S || g.accessTokenExpiresAt >= grant.maxExpiresAt)) {
+            this.onAudit?.({
+              event: "oauth.token_refreshed",
+              grantId: grant.grantId,
+              clientId: grant.clientId,
+              client: this.clientLabel(grant.clientId),
+              idleExpiresAt: new Date(grant.idleExpiresAt).toISOString(),
+              replayed: true,
+              ...(src ? { src } : {}),
+            });
+            this.save();
+            return respond(g.accessToken, remaining, grant.scope, g.refreshToken);
+          }
+          // 若此前签发的 access_token 已到期或临期（例如响应丢包数小时后才重试），补发新 access_token 并继续返回同一未消费的 refresh_token
+          delete this.store.accessTokens[g.accessToken];
+          grant.idleExpiresAt = Math.min(t + GRANT_IDLE_TTL_MS, grant.maxExpiresAt);
+          const fresh = this.issueAccessForGrant(grant, t);
+          nextRt.expiresAt = fresh.grantExpiry;
+          old.expiresAt = fresh.grantExpiry;
+          old.rotationGrace = {
+            accessToken: fresh.accessToken,
+            refreshToken: g.refreshToken,
+            accessTokenExpiresAt: fresh.accessExpiresAt,
+            rotatedAt: new Date(t).toISOString(),
+          };
+          this.onAudit?.({
+            event: "oauth.token_refreshed",
+            grantId: grant.grantId,
+            clientId: grant.clientId,
+            client: this.clientLabel(grant.clientId),
+            idleExpiresAt: new Date(grant.idleExpiresAt).toISOString(),
+            replayed: true,
+            ...(src ? { src } : {}),
+          });
+          this.save();
+          return respond(fresh.accessToken, fresh.expiresIn, grant.scope, g.refreshToken);
         }
-        throw oerr(400, "invalid_grant");
+        this.failToken(grantType, 400, "invalid_grant", "refresh_token_superseded", { ...clientMeta, grantId: grant.grantId });
       }
 
+      // 当前 refresh_token 被正式消费后，立即作废同授权更早的前驱 refresh_token（每条授权最多保留 1 个待确认前驱 + 1 个最新未用）
+      for (const [k, v] of Object.entries(this.store.refreshTokens)) {
+        if (k !== rawRt && v.grantId === grant.grantId && (v.used || v.revoked)) {
+          delete this.store.refreshTokens[k];
+        }
+      }
       grant.lastUsedAt = t;
       grant.idleExpiresAt = Math.min(t + GRANT_IDLE_TTL_MS, grant.maxExpiresAt);
       const issued = this.issueForGrant(grant, t);
       old.used = true;
       old.revoked = true;
+      // 前驱随新闲置上限同步（仍受 90 天 maxExpiresAt 截断），避免临近第 30 天轮换时跨旧闲置线重放提前失效
+      old.expiresAt = Math.min(grant.idleExpiresAt, grant.maxExpiresAt);
       old.rotationGrace = {
         accessToken: issued.accessToken,
         refreshToken: issued.refreshToken!,
@@ -844,11 +1045,12 @@ ${deployerInput}
         clientId: grant.clientId,
         client: this.clientLabel(grant.clientId),
         idleExpiresAt: new Date(grant.idleExpiresAt).toISOString(),
+        ...(src ? { src } : {}),
       });
       this.save();
       return respond(issued.accessToken, issued.expiresIn, grant.scope, issued.refreshToken);
     }
-    throw oerr(400, "unsupported_grant_type");
+    this.failToken(grantType, 400, "unsupported_grant_type", "unsupported_grant_type", clientMeta);
   }
 }
 

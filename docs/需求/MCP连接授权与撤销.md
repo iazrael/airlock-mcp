@@ -7,7 +7,7 @@
 
 - 默认仅本次使用：30 分钟短期 `access_token`，不签发 `refresh_token`，到期重新授权。
 - 「记住此连接」（后台续期）须同时满足：客户端注册声明支持 `refresh_token`、部署者通过身份校验、同意页显式勾选（默认不勾选，展示最迟重授权日期）。
-- 开启后台续期后受双上限约束：连续闲置 30 天自动过期；首次授权后最长 90 天，续期只推后闲置到期，绝不延长最长到期，也不扩大 `scope`。
+- 开启后台续期后，单次 `access_token` 有效期为 8 小时，刷新时保留前驱 `refresh_token` 直到新令牌真正被消费后才作废（防止响应丢包导致新旧失步掉线），并受双上限约束：连续闲置 30 天自动过期；首次授权后最长 90 天，续期只推后闲置到期，绝不延长最长到期，也不扩大 `scope`。
 
 ## 部署者身份校验（同意页准入）
 
@@ -33,7 +33,7 @@
 ## 审计日志
 
 - 每次 MCP 请求落一行 JSONL 到 `data/audit.log`（`0600`）：客户端、method、工具、项目、`grantId`、短 `sessionId`；经 Cloudflare Tunnel 访问的请求额外记 `src`（`CF-Connecting-IP` / `CF-IPCountry` / `CF-Ray`），直连请求无 `src`。
-- OAuth 生命周期事件（`oauth.register` / `oauth.grant_created` / `oauth.token_refreshed` / `oauth.grant_revoked` / `admin.approve_code_issued`）以 `event` 字段与 MCP 调用行区分。
+- OAuth 与鉴权事件（`oauth.register` / `oauth.grant_created` / `oauth.token_refreshed`（含 `replayed` 标记）/ `oauth.token_failed` / `oauth.authz_denied` / `oauth.grant_revoked` / `mcp.auth_failed` / `admin.approve_code_issued`）以 `event` 字段与 MCP 调用行区分。
 - 隐私红线：`audit.log` 与 CLI 输出一律不记录、不打印 `access_token`、`refresh_token`、`authorization_code`、`client_secret`、`code_verifier`、`MCP_PATH_SECRET`。
 
 字段与常量以 [src/app.ts](../../src/app.ts)、[src/auth/oauth21.ts](../../src/auth/oauth21.ts) 与 [scripts/airlock.ts](../../scripts/airlock.ts) 为准。

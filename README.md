@@ -18,7 +18,7 @@ Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定�
 
 ## 核心能力
 
-- **隐蔽前缀 + OAuth 2.1 分级授权、部署者验证与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。默认仅本次使用（30 分钟），开启后台续期（闲置 30 天 / 最长 90 天上限）须经部署者验证（可选 6 位 TOTP `ADMIN_TOTP_SECRET` 或本机 CLI `npm run airlock -- approve-code` 一次性批准码；支持 `REQUIRE_DEPLOYER_AUTH=1` 严格准入），并可通过本机 CLI（`grants list / revoke`、`clients list`、`audit`）免重启查看或单独断开连接。
+- **隐蔽前缀 + OAuth 2.1 分级授权、部署者验证与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及持久化 `refresh_token` 前驱保留（新令牌消费前重放旧令牌可幂等恢复，避免轮换丢包掉线）。默认仅本次使用（30 分钟），开启后台续期（单次 `access_token` 8 小时；闲置 30 天 / 最长 90 天上限）须经部署者验证（可选 6 位 TOTP `ADMIN_TOTP_SECRET` 或本机 CLI `npm run airlock -- approve-code` 一次性批准码；支持 `REQUIRE_DEPLOYER_AUTH=1` 严格准入），并可通过本机 CLI（`grants list / revoke`、`clients list`、`audit`）免重启查看或单独断开连接。
 - **多工作区路由**：通过 `WORKSPACE_ROOT`（保留别名 `default`）和 `WORKSPACE_ROOTS` 隔离暴露多个本地项目；每个路径工具必选 `project`，未知项目直接报错。
 - **16 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
 

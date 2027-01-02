@@ -136,9 +136,9 @@ export function createBridge(cfg: BridgeConfig) {
   fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(cfg.dataDir, 0o700);
 
-  // 审计日志（JSONL）：记录 MCP 调用与 OAuth 生命周期事件；
+  // 审计日志（JSONL）：记录 MCP 调用、鉴权失败与 OAuth 生命周期事件；
   // 字符串字段截 200 字符，客户端可控值经 JSON.stringify 转义，绝不记录 token / secret / code；
-  // MCP 调用行附带 src（CF 透传的访问来源，见 requestSource）
+  // 经隧道访问的 MCP/OAuth 事件附带 src（CF 透传的访问来源，见 requestSource）
   const auditLogPath = path.join(cfg.dataDir, "audit.log");
   const appendAudit = (entry: Record<string, unknown>) => {
     const line = JSON.stringify({ ts: new Date(now()).toISOString(), ...entry });
@@ -147,6 +147,7 @@ export function createBridge(cfg: BridgeConfig) {
     });
   };
   const writeOAuthAudit = (ev: OAuthAuditEvent) => {
+    const srcField = ev.src ? { src: ev.src } : {};
     if (ev.event === "oauth.register") {
       appendAudit({
         event: ev.event,
@@ -154,6 +155,7 @@ export function createBridge(cfg: BridgeConfig) {
         client: ev.client.slice(0, 200),
         redirectUris: ev.redirectUris.map((u) => u.slice(0, 200)),
         grantTypes: ev.grantTypes,
+        ...srcField,
       });
     } else if (ev.event === "oauth.grant_created") {
       appendAudit({
@@ -166,6 +168,7 @@ export function createBridge(cfg: BridgeConfig) {
         verifiedBy: ev.verifiedBy,
         scope: ev.scope.slice(0, 200),
         maxExpiresAt: ev.maxExpiresAt,
+        ...srcField,
       });
     } else if (ev.event === "oauth.token_refreshed") {
       appendAudit({
@@ -174,6 +177,19 @@ export function createBridge(cfg: BridgeConfig) {
         clientId: ev.clientId.slice(0, 200),
         client: ev.client.slice(0, 200),
         idleExpiresAt: ev.idleExpiresAt,
+        ...(ev.replayed ? { replayed: true } : {}),
+        ...srcField,
+      });
+    } else if (ev.event === "oauth.token_failed") {
+      appendAudit({
+        event: ev.event,
+        grantType: ev.grantType.slice(0, 64),
+        error: ev.error.slice(0, 64),
+        reason: ev.reason.slice(0, 64),
+        ...(ev.grantId ? { grantId: ev.grantId.slice(0, 200) } : {}),
+        ...(ev.clientId ? { clientId: ev.clientId.slice(0, 200) } : {}),
+        ...(ev.client ? { client: ev.client.slice(0, 200) } : {}),
+        ...srcField,
       });
     } else if (ev.event === "oauth.authz_denied") {
       appendAudit({
@@ -181,6 +197,7 @@ export function createBridge(cfg: BridgeConfig) {
         clientId: ev.clientId.slice(0, 200),
         client: ev.client.slice(0, 200),
         reason: ev.reason,
+        ...srcField,
       });
     }
   };
@@ -308,17 +325,39 @@ export function createBridge(cfg: BridgeConfig) {
   async function handleMcp(req: http.IncomingMessage, res: http.ServerResponse) {
     const auth = req.headers.authorization ?? "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    const tokenRec = token ? oauth.verifyAccessToken(token) : null;
-    if (!tokenRec) {
+    const sid = req.headers["mcp-session-id"];
+    const sidStr = typeof sid === "string" ? sid : undefined;
+    const src = requestSource(req);
+    const authResult = oauth.verifyAccessTokenDetailed(token);
+    if (!authResult.ok) {
+      appendAudit({
+        event: "mcp.auth_failed",
+        method: (req.method ?? "UNKNOWN").slice(0, 16),
+        reason: authResult.reason,
+        ...(authResult.clientId ? { clientId: authResult.clientId.slice(0, 200) } : {}),
+        ...(authResult.client ? { client: authResult.client.slice(0, 200) } : {}),
+        ...(authResult.grantId ? { grantId: authResult.grantId.slice(0, 200) } : {}),
+        ...(sidStr ? { sessionId: sidStr.slice(0, 8) } : {}),
+        ...(src ? { src } : {}),
+      });
       res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "unauthorized" }));
       return;
     }
-    const sid = req.headers["mcp-session-id"];
-    const sidStr = typeof sid === "string" ? sid : undefined;
+    const tokenRec = authResult.token;
     const entry = sidStr ? sessions.get(sidStr) : undefined;
     // 禁止跨授权复用其他 grant 的 mcp-session-id
     if (entry && (entry.grantId !== tokenRec.grantId || entry.clientId !== tokenRec.clientId)) {
+      appendAudit({
+        event: "mcp.auth_failed",
+        method: (req.method ?? "UNKNOWN").slice(0, 16),
+        reason: "session_grant_mismatch",
+        clientId: tokenRec.clientId.slice(0, 200),
+        client: oauth.clientLabel(tokenRec.clientId).slice(0, 200),
+        ...(tokenRec.grantId ? { grantId: tokenRec.grantId.slice(0, 200) } : {}),
+        ...(sidStr ? { sessionId: sidStr.slice(0, 8) } : {}),
+        ...(src ? { src } : {}),
+      });
       res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "unauthorized" }));
       return;
@@ -332,7 +371,6 @@ export function createBridge(cfg: BridgeConfig) {
         return rpcError(res, 400, "Invalid JSON body");
       }
       // 单对象与 JSON-RPC batch 数组都审：数组逐条记，防整批绕过审计
-      const src = requestSource(req);
       if (Array.isArray(body)) {
         for (const m of body) {
           if (typeof m === "object" && m !== null) auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, m as Record<string, unknown>, src);
@@ -473,7 +511,7 @@ export function createBridge(cfg: BridgeConfig) {
           return;
         }
       }
-      if (await oauth.handle(req, res, url)) return;
+      if (await oauth.handle(req, res, url, requestSource(req))) return;
       // 纯 404 无 body：不向探测者暴露这是 JSON API（2026-12-20）
       res.writeHead(404).end();
     } catch (e) {

@@ -105,8 +105,19 @@ describe("1. OAuth 2.1 client_secret_post + PKCE", () => {
     });
     expect(ok.status).toBe(200);
     const body = await ok.json();
-    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 1800, scope: "bridge:mcp" });
+    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 28800, scope: "bridge:mcp" });
     expect(body.access_token && body.refresh_token).toBeTruthy();
+
+    // 临时授权（未勾选 remember）仍保持 30 分钟短期 access_token
+    const ephCode = await getCode(c.client_id, verifier, { scope: "bridge:mcp", remember: false });
+    const ephOk = await postForm(P + "/oauth/token", {
+      grant_type: "authorization_code", code: ephCode, redirect_uri: REDIRECT, code_verifier: verifier,
+      client_id: c.client_id, client_secret: c.client_secret!,
+    });
+    expect(ephOk.status).toBe(200);
+    const ephBody = await ephOk.json();
+    expect(ephBody).toMatchObject({ token_type: "Bearer", expires_in: 1800, scope: "bridge:mcp" });
+    expect(ephBody.refresh_token).toBeUndefined();
 
     const bad = await postForm(P + "/oauth/token", {
       grant_type: "authorization_code", code: await getCode(c.client_id, verifier), code_verifier: "wrong",
@@ -160,7 +171,7 @@ describe("1. OAuth 2.1 client_secret_post + PKCE", () => {
   });
 });
 
-describe("2. refresh_token 120s grace window", () => {
+describe("2. refresh_token predecessor retention until successor consumption", () => {
   async function tokens() {
     const c = await register();
     const verifier = "w".repeat(50);
@@ -173,34 +184,68 @@ describe("2. refresh_token 120s grace window", () => {
   const refresh = (c: { client_id: string; client_secret?: string }, rt: string, extra: Record<string, string> = {}) =>
     postForm(P + "/oauth/token", { grant_type: "refresh_token", refresh_token: rt, client_id: c.client_id, client_secret: c.client_secret!, ...extra });
 
-  it("replays identical tokens within 120s", async () => {
+  it("replays predecessor refresh_token across hours until successor is consumed, refreshing expired access_token if needed", async () => {
     const { c, t } = await tokens();
     const first = await (await refresh(c, t.refresh_token)).json();
     expect(first.access_token).not.toBe(t.access_token);
+    expect(first.expires_in).toBe(28800);
+
+    // 30 秒后重放旧 refresh_token：幂等返回同一组新令牌
     now += 30_000;
-    const replay = await refresh(c, t.refresh_token);
-    expect(replay.status).toBe(200);
-    const again = await replay.json();
-    expect(again.access_token).toBe(first.access_token);
-    expect(again.refresh_token).toBe(first.refresh_token);
-    expect(again.expires_in).toBeLessThan(first.expires_in);
+    const replayShort = await refresh(c, t.refresh_token);
+    expect(replayShort.status).toBe(200);
+    const againShort = await replayShort.json();
+    expect(againShort.access_token).toBe(first.access_token);
+    expect(againShort.refresh_token).toBe(first.refresh_token);
+    expect(againShort.expires_in).toBeLessThan(first.expires_in);
     const disk = JSON.parse(fs.readFileSync(path.join(tmp, "oauth.json"), "utf8"));
     expect(disk.refreshTokens[t.refresh_token].rotationGrace).toBeTruthy();
+
+    // 2 小时后（远超旧 120s 宽限窗）只要新 refresh_token 尚未消费，仍可幂等恢复
+    now += 2 * 3600 * 1000;
+    const replayHours = await refresh(c, t.refresh_token);
+    expect(replayHours.status).toBe(200);
+    const againHours = await replayHours.json();
+    expect(againHours.access_token).toBe(first.access_token);
+    expect(againHours.refresh_token).toBe(first.refresh_token);
+    expect(againHours.expires_in).toBeLessThan(againShort.expires_in);
+
+    // 9 小时后（此前签发的 8 小时 access_token 已过期）重放旧 refresh_token：补发新 access_token 并保持同一未消费 refresh_token
+    now += 7 * 3600 * 1000;
+    const replayExpiredAt = await refresh(c, t.refresh_token);
+    expect(replayExpiredAt.status).toBe(200);
+    const freshAt = await replayExpiredAt.json();
+    expect(freshAt.access_token).not.toBe(first.access_token);
+    expect(freshAt.refresh_token).toBe(first.refresh_token);
+    expect(freshAt.expires_in).toBe(28800);
+    expect(oauthInst.verifyAccessToken(freshAt.access_token)).toBeTruthy();
   });
 
-  it("rejects after 120s, for another client, and for another resource", async () => {
+  it("rejects predecessor once successor is consumed, and rejects for another client or resource", async () => {
     const { c, t } = await tokens();
-    await refresh(c, t.refresh_token);
+    const first = await (await refresh(c, t.refresh_token)).json();
     const other = await register();
     const r1 = await refresh(other, t.refresh_token);
     expect(r1.status).toBe(400);
     expect((await r1.json()).error).toBe("invalid_grant");
     const r2 = await refresh(c, t.refresh_token, { resource: "https://evil.example.com/mcp" });
     expect(r2.status).toBe(400);
-    now += 121_000;
-    const r3 = await refresh(c, t.refresh_token);
-    expect(r3.status).toBe(400);
-    expect((await r3.json()).error).toBe("invalid_grant");
+
+    // 新 refresh_token 被正式消费后，更早的前驱立即作废（仅保留最新一对）
+    now += 60_000;
+    const second = await refresh(c, first.refresh_token);
+    expect(second.status).toBe(200);
+    const secondBody = await second.json();
+    expect(secondBody.refresh_token).not.toBe(first.refresh_token);
+
+    const stalePredecessor = await refresh(c, t.refresh_token);
+    expect(stalePredecessor.status).toBe(400);
+    expect((await stalePredecessor.json()).error).toBe("invalid_grant");
+
+    // 此时 first.refresh_token 成为新的前驱，在 second.refresh_token 消费前仍可重放
+    const latestPredecessor = await refresh(c, first.refresh_token);
+    expect(latestPredecessor.status).toBe(200);
+    expect((await latestPredecessor.json()).refresh_token).toBe(secondBody.refresh_token);
   });
 });
 
@@ -2232,7 +2277,7 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
         });
         expect(r.status).toBe(200);
         const body = (await r.json()) as { refresh_token: string; expires_in: number };
-        expect(body.expires_in).toBe(1800);
+        expect(body.expires_in).toBe(28800);
         rt = body.refresh_token;
       }
       // 模拟重启后推进到距离 90 天上限只剩 600 秒
@@ -2249,16 +2294,50 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       expect(nearBody.expires_in).toBeLessThanOrEqual(600);
       expect(inst.o.verifyAccessToken(nearBody.access_token)).toBeTruthy();
 
-      // 超过 90 天绝对上限后，access 与 refresh 全部失效
+      // 超过 90 天绝对上限后，access 与 refresh（含前驱）全部失效
       clk += 601 * 1000;
       expect(inst.o.verifyAccessToken(nearBody.access_token)).toBeNull();
-      const afterCap = await fetch(inst.base + P + "/oauth/token", {
+      for (const expiredRt of [rt, nearBody.refresh_token]) {
+        const afterCap = await fetch(inst.base + P + "/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form({ grant_type: "refresh_token", refresh_token: expiredRt, client_id: reg.client_id, client_secret: reg.client_secret }),
+        });
+        expect(afterCap.status).toBe(400);
+        expect((await afterCap.json()).error).toBe("invalid_grant");
+      }
+
+      // 4) 临近 30 天闲置边界轮换后，跨旧 30 天线并经重启仍可重放前驱 refresh_token
+      const edgeGrant = await runOAuthFlow(inst.base, reg, { remember: true, deployerCode: inst.o.issueApproveCode().code });
+      const edgeRt0 = String(edgeGrant.token!.refresh_token);
+      clk += 29 * DAY + 23 * 3600 * 1000; // 第 29 天 23h，距原 30 天闲置线仅剩 1h
+      const edgeRot = (await (await fetch(inst.base + P + "/oauth/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: form({ grant_type: "refresh_token", refresh_token: nearBody.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+        body: form({ grant_type: "refresh_token", refresh_token: edgeRt0, client_id: reg.client_id, client_secret: reg.client_secret }),
+      })).json()) as { access_token: string; refresh_token: string };
+      clk += 2 * 3600 * 1000; // 跨过原第 30 天闲置线（第 30 天 +1h）
+      await inst.close();
+      inst = await startServer(); // 模拟重启从磁盘恢复前驱
+      const edgeReplay = await fetch(inst.base + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: edgeRt0, client_id: reg.client_id, client_secret: reg.client_secret }),
       });
-      expect(afterCap.status).toBe(400);
-      expect((await afterCap.json()).error).toBe("invalid_grant");
+      expect(edgeReplay.status).toBe(200);
+      expect((await edgeReplay.json()).refresh_token).toBe(edgeRot.refresh_token);
+
+      // 超过新闲置 30 天上限后，前驱与新 refresh_token 均失效
+      clk += 30 * DAY + 1000;
+      for (const rtAfterIdle of [edgeRt0, edgeRot.refresh_token]) {
+        const failRes = await fetch(inst.base + P + "/oauth/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form({ grant_type: "refresh_token", refresh_token: rtAfterIdle, client_id: reg.client_id, client_secret: reg.client_secret }),
+        });
+        expect(failRes.status).toBe(400);
+        expect((await failRes.json()).error).toBe("invalid_grant");
+      }
     } finally {
       await inst.close();
     }
@@ -2381,7 +2460,7 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       const tokA = flowA.token as { access_token: string; refresh_token: string };
       const tokB = flowB.token as { access_token: string; refresh_token: string };
 
-      // 为 A 做一次刷新，使旧 refresh_token 进入 120s 重放宽限窗
+      // 为 A 做一次刷新，使旧 refresh_token 进入前驱保留状态
       const refA = (await (await fetch(o + P + "/oauth/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -2517,6 +2596,185 @@ describe("8. Grant lifecycle, scope/offline decoupling, migration & local admin 
       expect(byClientId.code).toBe(0);
       const clientEntries = (JSON.parse(byClientId.stdout) as { entries: Array<Record<string, unknown>> }).entries;
       expect(clientEntries.some((e) => e.method === "initialize" && e.grantId === grantAId)).toBe(true);
+    } finally {
+      await bridge.close();
+    }
+  }, 20000);
+
+  it("audits oauth.token_failed, mcp.auth_failed and replayed refreshes without leaking credentials", async () => {
+    const d = fs.mkdtempSync(path.join(tmp, "audit-fail-"));
+    const sock = path.join(d, "admin.sock");
+    let clk = Date.parse("2026-06-01T00:00:00Z");
+    const bridge = createBridge({
+      workspaceRoot: ws,
+      publicBaseUrl: BASE,
+      pathSecret: S,
+      dataDir: d,
+      adminSocketPath: sock,
+      backupDir: path.join(d, "backups"),
+      jobTempRoot: path.join(d, "job-tmp"),
+      jobHomeRoot: path.join(d, "job-home"),
+      now: () => clk,
+      port: 0,
+    });
+    await bridge.listen();
+    const port = (bridge.server.address() as AddressInfo).port;
+    const o = `http://127.0.0.1:${port}`;
+    const cfHeaders = { "CF-Connecting-IP": "203.0.113.42", "CF-IPCountry": "US", "CF-Ray": "8f1234567890abcd-LAX" };
+    const execCli = async (args: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(args, {
+        socketPath: sock,
+        stdout: (s) => { stdout += s + "\n"; },
+        stderr: (s) => { stderr += s + "\n"; },
+      });
+      return { code, stdout, stderr };
+    };
+    try {
+      const reg = (await (await fetch(o + P + "/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...cfHeaders },
+        body: JSON.stringify({
+          redirect_uris: [REDIRECT],
+          token_endpoint_auth_method: "client_secret_post",
+          grant_types: ["authorization_code", "refresh_token"],
+          client_name: "FailAuditClient",
+        }),
+      })).json()) as { client_id: string; client_secret: string };
+
+      const flow = await runOAuthFlow(o, reg, { remember: true, deployerCode: bridge.oauth.issueApproveCode().code });
+      const tok1 = flow.token as { access_token: string; refresh_token: string; expires_in: number };
+      expect(tok1.expires_in).toBe(28800);
+      const grantId = bridge.oauth.verifyAccessToken(tok1.access_token)!.grantId!;
+
+      // 1) 正常刷新 + 2 小时后重放前驱 refresh_token（记录 replayed: true）
+      const ref1 = (await (await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: tok1.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      })).json()) as { access_token: string; refresh_token: string };
+      clk += 2 * 3600 * 1000;
+      const replayRes = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: tok1.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(replayRes.status).toBe(200);
+
+      // 2) 消费 ref1.refresh_token 后，再重放 tok1.refresh_token → 400 + oauth.token_failed(unknown_refresh_token)
+      const ref2Res = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: ref1.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(ref2Res.status).toBe(200);
+      const ref2 = (await ref2Res.json()) as { access_token: string; refresh_token: string };
+
+      const staleRes = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: tok1.refresh_token, client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(staleRes.status).toBe(400);
+
+      // 3) 错误 client_secret → 401 + oauth.token_failed(invalid_client_secret)
+      const badSecretRes = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: ref2.refresh_token, client_id: reg.client_id, client_secret: "wrong-secret-value" }),
+      });
+      expect(badSecretRes.status).toBe(401);
+
+      // 4) /mcp 鉴权失败：无 token、未知 token、原型链键名、跨授权 session 复用、过期 access_token
+      const missingTok = await fetch(o + P + "/mcp", { method: "POST", headers: { "Content-Type": "application/json", ...cfHeaders }, body: "{}" });
+      expect(missingTok.status).toBe(401);
+      const bogusToken = "bogus-bearer-token-should-not-leak";
+      const badTok = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bogusToken}`, ...cfHeaders },
+        body: "{}",
+      });
+      expect(badTok.status).toBe(401);
+      // 原型链属性名不得触发 500，且应落失败审计
+      const protoMcp = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer toString", ...cfHeaders },
+        body: "{}",
+      });
+      expect(protoMcp.status).toBe(401);
+      const protoClient = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: "toString", client_id: "toString", client_secret: "x" }),
+      });
+      expect(protoClient.status).toBe(401);
+      const protoRt = await fetch(o + P + "/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...cfHeaders },
+        body: form({ grant_type: "refresh_token", refresh_token: "toString", client_id: reg.client_id, client_secret: reg.client_secret }),
+      });
+      expect(protoRt.status).toBe(400);
+
+      // 跨授权复用 mcp-session-id → 401 + mcp.auth_failed(session_grant_mismatch)
+      const flow2 = await runOAuthFlow(o, reg, { remember: false });
+      const tokOther = flow2.token as { access_token: string };
+      const initRes = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${ref2.access_token}`,
+          ...cfHeaders,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } }),
+      });
+      expect(initRes.status).toBe(200);
+      const sid1 = initRes.headers.get("mcp-session-id")!;
+      const crossSid = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${tokOther.access_token}`,
+          "mcp-session-id": sid1,
+          ...cfHeaders,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      expect(crossSid.status).toBe(401);
+
+      clk += 8 * 3600 * 1000 + 1000;
+      const expiredTok = await fetch(o + P + "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ref2.access_token}`, ...cfHeaders },
+        body: "{}",
+      });
+      expect(expiredTok.status).toBe(401);
+
+      await new Promise<void>((r) => setTimeout(r, 50));
+      const auditJson = await execCli(["audit", "--limit", "50", "--json"]);
+      expect(auditJson.code).toBe(0);
+      // 严禁泄露任何令牌或密钥
+      for (const secret of [tok1.access_token, tok1.refresh_token, ref1.refresh_token, ref2.access_token, ref2.refresh_token, tokOther.access_token, reg.client_secret, "wrong-secret-value", bogusToken, S]) {
+        expect(auditJson.stdout).not.toContain(secret);
+      }
+      const entries = (JSON.parse(auditJson.stdout) as { entries: Array<Record<string, unknown>> }).entries;
+      expect(entries.some((e) => e.event === "oauth.token_refreshed" && e.grantId === grantId && e.replayed === true && (e.src as Record<string, string>)?.ip === "203.0.113.42")).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.token_failed" && e.error === "invalid_grant" && e.reason === "unknown_refresh_token" && e.clientId === reg.client_id)).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.token_failed" && e.error === "invalid_client" && e.reason === "invalid_client_secret" && e.clientId === reg.client_id)).toBe(true);
+      expect(entries.some((e) => e.event === "oauth.token_failed" && e.error === "invalid_client" && e.reason === "unknown_client")).toBe(true);
+      expect(entries.some((e) => e.event === "mcp.auth_failed" && e.reason === "missing_token")).toBe(true);
+      expect(entries.some((e) => e.event === "mcp.auth_failed" && e.reason === "unknown_token")).toBe(true);
+      expect(entries.some((e) => e.event === "mcp.auth_failed" && e.reason === "session_grant_mismatch")).toBe(true);
+      expect(entries.some((e) => e.event === "mcp.auth_failed" && e.reason === "token_expired" && e.grantId === grantId)).toBe(true);
+
+      const auditHuman = await execCli(["audit", "--limit", "50"]);
+      expect(auditHuman.code).toBe(0);
+      expect(auditHuman.stdout).toContain("oauth.token_failed");
+      expect(auditHuman.stdout).toContain("reason=unknown_refresh_token");
+      expect(auditHuman.stdout).toContain("replayed=true");
+      expect(auditHuman.stdout).toContain("mcp.auth_failed");
     } finally {
       await bridge.close();
     }
