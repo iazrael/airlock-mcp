@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { decodeBase32, verifyTotp } from "./totp.js";
+import { renderAuthorizeErrorPage, renderAuthorizePage } from "./authorizePage.js";
 
 export const ACCESS_TTL_S = 1800;
 export const OFFLINE_ACCESS_TTL_S = 8 * 3600;
@@ -204,7 +205,6 @@ function safeEq(a: string, b: string): boolean {
   const x = Buffer.from(a), y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
 }
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const fmtDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 function ownGet<T>(map: Record<string, T>, key: string): T | undefined {
   return Object.hasOwn(map, key) ? map[key] : undefined;
@@ -576,20 +576,30 @@ export class OAuthServer {
     const client = ownGet(this.store.clients, q.get("client_id") ?? "");
     const redirectUri = q.get("redirect_uri") ?? "";
     // Without a trusted client + redirect_uri we must not redirect: show the error instead.
-    if (!client || !client.redirectUris.includes(redirectUri)) return this.html(res, 400, "<h1>Invalid client or redirect_uri</h1>");
-    if (q.get("response_type") !== "code") return this.html(res, 400, "<h1>unsupported_response_type</h1>");
-    if (q.get("code_challenge_method") !== "S256" || !q.get("code_challenge")) return this.html(res, 400, "<h1>PKCE S256 required</h1>");
+    if (!client || !client.redirectUris.includes(redirectUri)) {
+      return this.html(res, 400, renderAuthorizeErrorPage("Invalid client or redirect_uri", "客户端未注册或回调地址不在白名单内，请从客户端重新发起连接。"));
+    }
+    if (q.get("response_type") !== "code") {
+      return this.html(res, 400, renderAuthorizeErrorPage("unsupported_response_type", "仅支持 OAuth 2.1 授权码模式（response_type=code）。"));
+    }
+    if (q.get("code_challenge_method") !== "S256" || !q.get("code_challenge")) {
+      return this.html(res, 400, renderAuthorizeErrorPage("PKCE S256 required", "客户端必须提供 PKCE S256 校验参数。"));
+    }
     const resource = q.get("resource") ?? this.resource;
-    if (resource !== this.resource) return this.html(res, 400, "<h1>invalid_target</h1>");
+    if (resource !== this.resource) {
+      return this.html(res, 400, renderAuthorizeErrorPage("invalid_target", "请求的目标资源地址与当前 Airlock 实例不匹配。"));
+    }
     const clientAllowedScopes = client.scope.split(/\s+/).filter(Boolean);
     let scope: string;
     try {
       scope = this.normScope(q.get("scope"), clientAllowedScopes);
     } catch {
-      return this.html(res, 400, "<h1>invalid_scope</h1>");
+      return this.html(res, 400, renderAuthorizeErrorPage("invalid_scope", "请求的权限范围超出允许集合。"));
     }
     const resourceScopes = scope.split(" ").filter((s) => s !== "offline_access");
-    if (!resourceScopes.includes("bridge:mcp")) return this.html(res, 400, "<h1>invalid_scope</h1>");
+    if (!resourceScopes.includes("bridge:mcp")) {
+      return this.html(res, 400, renderAuthorizeErrorPage("invalid_scope", "缺少必需的 bridge:mcp 权限范围。"));
+    }
     const resourceScope = resourceScopes.join(" ");
 
     const id = b64u(), browserToken = b64u(), csrf = b64u();
@@ -608,39 +618,20 @@ export class OAuthServer {
     };
     this.save();
 
-    const canOffline = client.grantTypes.includes("refresh_token");
-    const hasTotp = Boolean(this.totpSecretBytes);
-    const maxDate = fmtDate(t + GRANT_MAX_TTL_MS);
-    const clientDisplay = client.clientName
-      ? `${esc(client.clientName)} (self-reported, id: <code>${esc(client.clientId.slice(0, 8))}</code>)`
-      : `<code>${esc(client.clientId.slice(0, 8))}</code>`;
-    const authHint = this.requireDeployerAuth
-      ? hasTotp
-        ? "已开启严格部署者准入：批准授权必须输入 6 位 TOTP 验证码或本机一次性批准码。"
-        : "已开启严格部署者准入：批准授权必须输入本机 CLI 签发的一次性批准码（<code>npm run airlock -- approve-code</code>）。"
-      : hasTotp
-        ? "默认仅本次使用（30 分钟）；勾选「记住此连接」需输入 6 位 TOTP 验证码或本机一次性批准码。"
-        : "默认仅本次使用（30 分钟）；尚未配置 TOTP，勾选「记住此连接」必须输入本机 CLI 签发的一次性批准码（<code>npm run airlock -- approve-code</code>）。";
-    const codePlaceholder = hasTotp ? "6 位 TOTP 或本机一次性批准码" : "本机一次性批准码（XXXXX-XXXXX）";
-    const offlineOption = canOffline
-      ? `<p><label><input type="checkbox" name="remember" value="1"> 记住此连接（允许后台续期；连续闲置 30 天或最迟 <code>${esc(maxDate)}</code> 需重新授权；需部署者验证）</label></p>`
-      : `<p>此客户端未声明支持 <code>refresh_token</code>，仅支持临时使用（30 分钟）。</p>`;
-    const deployerInput = (canOffline || this.requireDeployerAuth)
-      ? `<p><label>部署者验证码：<input type="text" name="deployer_code" autocomplete="one-time-code" placeholder="${esc(codePlaceholder)}"${this.requireDeployerAuth ? " required" : ""}></label></p>`
-      : "";
-
-    const page = `<!doctype html><meta charset="utf-8"><title>Authorize Airlock</title>
-<h1>Authorize MCP client</h1>
-<p>Client: ${clientDisplay}</p>
-<p>Resource: <code>${esc(this.redactResource(resource))}</code></p>
-<p>Permissions: <code>${esc(resourceScope)}</code></p>
-<p>Redirect URI: <code>${esc(redirectUri)}</code></p>
-<p>${authHint}</p>
-<form method="post" action="${esc(this.prefix)}/oauth/authorize">
-<input type="hidden" name="request_id" value="${esc(id)}"><input type="hidden" name="csrf" value="${esc(csrf)}">
-${offlineOption}
-${deployerInput}
-<button name="decision" value="approve">Approve</button> <button name="decision" value="deny">Deny</button></form>`;
+    const page = renderAuthorizePage({
+      prefix: this.prefix,
+      requestId: id,
+      csrf,
+      clientId: client.clientId,
+      clientName: client.clientName,
+      redactedResource: this.redactResource(resource),
+      resourceScope,
+      redirectUri,
+      canOffline: client.grantTypes.includes("refresh_token"),
+      hasTotp: Boolean(this.totpSecretBytes),
+      requireDeployerAuth: this.requireDeployerAuth,
+      maxDate: fmtDate(t + GRANT_MAX_TTL_MS),
+    });
     return this.html(res, 200, page, {
       "Set-Cookie": `bridge_authz=${browserToken}; HttpOnly; Secure; SameSite=Strict; Path=${this.prefix}/oauth/authorize; Max-Age=300`,
     });
@@ -653,7 +644,7 @@ ${deployerInput}
     const cookie = /(?:^|;\s*)bridge_authz=([^;]+)/.exec(req.headers.cookie ?? "")?.[1] ?? "";
     const t = this.now();
     if (!ar || ar.expiresAt < t || !safeEq(ar.csrf, String(form.csrf ?? "")) || !safeEq(ar.browserToken, cookie)) {
-      return this.html(res, 400, "<h1>Request expired or invalid</h1>");
+      return this.html(res, 400, renderAuthorizeErrorPage("Request expired or invalid", "本次授权请求已过期或已使用，请返回客户端重新发起连接。"));
     }
     delete this.store.authorizationRequests[reqId];
     const clearCookie = { "Set-Cookie": `bridge_authz=; HttpOnly; Secure; SameSite=Strict; Path=${this.prefix}/oauth/authorize; Max-Age=0` };
@@ -678,7 +669,12 @@ ${deployerInput}
             reason: "deployer_auth_required",
             ...(src ? { src } : {}),
           });
-          return this.html(res, 400, "<h1>Deployer verification required</h1><p>A valid TOTP or local approve code is required.</p>", clearCookie);
+          return this.html(
+            res,
+            400,
+            renderAuthorizeErrorPage("Deployer verification required", "开启后台续期或严格准入时必须提供有效的 6 位 TOTP 验证码或本机一次性批准码，请返回客户端重新发起授权。"),
+            clearCookie,
+          );
         }
         // 高熵本机一次性批准码不受 TOTP 爆破限流锁死，确保本机管理员始终可紧急授权
         if (this.consumeApproveCode(rawCode, t)) {
@@ -693,7 +689,12 @@ ${deployerInput}
               reason: "rate_limited",
               ...(src ? { src } : {}),
             });
-            return this.html(res, 429, "<h1>Too many failed verification attempts</h1><p>Please wait 10 minutes before retrying.</p>", clearCookie);
+            return this.html(
+              res,
+              429,
+              renderAuthorizeErrorPage("Too many failed verification attempts", "验证失败次数过多，请等待 10 分钟后重试，或使用本机 CLI 签发的一次性批准码。"),
+              clearCookie,
+            );
           }
           const totpResult = this.totpSecretBytes ? verifyTotp(this.totpSecretBytes, rawCode, t, this.store.lastTotpStep) : { ok: false };
           if (totpResult.ok && totpResult.step !== undefined) {
@@ -709,7 +710,12 @@ ${deployerInput}
               reason: "invalid_code",
               ...(src ? { src } : {}),
             });
-            return this.html(res, 400, "<h1>Invalid or expired verification code</h1>", clearCookie);
+            return this.html(
+              res,
+              400,
+              renderAuthorizeErrorPage("Invalid or expired verification code", "验证码无效或已过期，请返回客户端重新发起授权并核对验证码。"),
+              clearCookie,
+            );
           }
         }
         this.store.failedAuthzAttempts = [];
